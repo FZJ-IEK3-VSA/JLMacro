@@ -1,0 +1,1118 @@
+# Base-year calibration of benchmark quantities from the exported accounts.
+
+using Arrow, DataFrames, LinearAlgebra
+
+"Fixture table and scalar metadata from `datadir`, with or without the `.arrow` suffix."
+function read_fixture(datadir::AbstractString)
+    path = endswith(datadir, ".arrow") ? datadir : datadir * ".arrow"
+    isfile(path) || error("no fixture at $path; run data/export_data.py")
+    tbl = Arrow.Table(path)
+    meta = Arrow.getmetadata(tbl)
+    scalars = Dict{String,Float64}(
+        String(k) => parse(Float64, v) for (k, v) in something(meta, Dict{String,String}()))
+    return DataFrame(tbl), scalars
+end
+
+struct MacroData
+    sectors::Vector{String}
+    regions::Vector{String}
+    region_of::Vector{Int}            # region index per sector
+    Z0::Matrix{Float64}               # intermediate flows, i supplies j
+    x0::Vector{Float64}               # gross output (row identity)
+    l0::Vector{Float64}               # labour cost
+    l0_skill::Matrix{Float64}         # (N,K) wage bill by skill tier
+    kd0::Vector{Float64}              # capital demand: cap0 + residual profits
+    tax0::Vector{Float64}             # production taxes (kd0-floor adjusted)
+    tax_floor0::Vector{Float64}       # (N) the kd0 floor's transfer within tax0, nonpositive
+    imp0::Vector{Float64}             # imported intermediates
+    ty0::Vector{Float64}              # output tax rates tax0 ./ x0
+    cons0::Matrix{Float64}            # (N,R) household consumption
+    gov_r::Matrix{Float64}            # (N,R) government demand by demanding region
+    inv_r::Matrix{Float64}            # (N,R) investment by demanding region
+    invnt_r::Matrix{Float64}          # (N,R) inventory change by demanding region
+    exp0::Vector{Float64}             # exports to external rest-of-world
+    # aggregates and per-region household scalars
+    ctax0::Vector{Float64}            # (R) consumer taxes
+    # (R) final-demand imports per demanding region
+    m_c0::Vector{Float64}; m_g0::Vector{Float64}
+    m_i0::Vector{Float64}; m_n0::Vector{Float64}
+    tc0::Vector{Float64}              # (R) consumption tax rate
+    tg0::Vector{Float64}; ti0::Vector{Float64}   # (R) product tax on government, investment
+    c0_r::Vector{Float64}             # (R) gross-of-tax consumption expenditure
+    theta_r::Matrix{Float64}          # (N,R) within-region consumption shares
+    bhi_r::Vector{Float64}            # base rule income l + Pi (floored)
+    wedge_r::Vector{Float64}          # scarred-closure income wedge
+    pish_r::Vector{Float64}           # profit share of regional capital income
+    sav_rate_r::Vector{Float64}       # inferred Muellbauer savings rate
+    sav_rate_given::Vector{Bool}      # (R) rate observed or stratified, so income derives from it
+    nu_r::Vector{Float64}             # (R) the rule's other-outlay coefficient
+    savinv0_r::Vector{Float64}        # base savings available for investment
+    borrow0_r::Vector{Float64}        # base-year household borrowing (negative savings)
+    g0::Float64; i0::Float64; n0::Float64   # government / investment / inventory expenditure
+    govdef0::Float64; xtot::Float64
+    # production-structure sets
+    essential::BitMatrix              # (N,N) essential-input indicator
+    emask::BitVector; mmask::BitVector  # KLEMS energy / materials suppliers
+    gamma0::Matrix{Float64}           # (N,R) LES subsistence quantities
+    base_of::Vector{Int}              # base-good index per sector (region prefix stripped)
+    # satellite accounts (physical units), observed per-region rates and bilateral flows
+    co2::Vector{Float64}              # (N) fossil CO2 emissions, kg
+    qcarb::Matrix{Float64}            # (N,N) CO2 in the fuel i that j buys, kg
+    ch4::Vector{Float64}              # (N) fossil CH4, kg
+    n2o::Vector{Float64}              # (N) N2O, kg
+    sf6::Vector{Float64}              # (N) SF6, kg
+    hfc::Vector{Float64}              # (N) HFCs, kg CO2-eq
+    pfc::Vector{Float64}              # (N) PFCs, kg CO2-eq
+    co2_hh::Vector{Float64}           # (R) household and government direct CO2, kg
+    hhco2::Matrix{Float64}            # (N,R) the household part of co2_hh on each row it buys, kg
+    cons_fuel_sh::Matrix{Float64}     # (N,R) fuel products' share of each household purchase
+    emp0_skill::Matrix{Float64}       # (N,K) employment heads by skill tier
+    hours0_skill::Matrix{Float64}     # (N,K) hours worked by skill tier
+    net_os0::Vector{Float64}          # (N) net operating surplus
+    cfc0::Vector{Float64}             # (N) consumption of fixed capital
+    sav_rate_data_r::Vector{Float64}  # (R) observed savings rate, NaN where absent
+    inc_tax_rate_r::Vector{Float64}   # (R) observed income-tax rate, NaN where absent
+    pay_tax_rate_r::Vector{Float64}   # (R) observed payroll-tax rate, NaN where absent
+    ur_rate_r::Vector{Float64}        # (R) observed unemployment rate, NaN where absent
+    ur_rate_rk::Matrix{Float64}       # (R,K) observed unemployment rate by tier, NaN where absent
+    ur_floor_k::Vector{Float64}       # (K) frictional unemployment floor by tier, NaN where absent
+    own_flows_r::Matrix{Float64}      # (R,R) equity income row receives from column, NaN absent
+    accounts_r::Matrix{Float64}       # (R, length(ACCOUNT_ITEMS)) sector-account levels, NaN absent
+    sectors_r::Vector{Vector{Int}}    # (R) sector indices per region
+    skills::Vector{String}            # tier set the model runs on, grouped or the fixture's
+    own_in_r::Vector{Float64}         # (R) equity income from outside regions, as portfolio_income
+    benefit_rate_r::Vector{Float64}   # (R) government social benefits over compensation, NaN absent
+    inc_tax_take_r::Vector{Float64}   # (R) household income tax over compensation, NaN absent
+    arm_sigma_m::Matrix{Float64}      # (G,R) origin elasticity per (base good, buyer), NaN absent
+    arm_sigma_m_lo::Matrix{Float64}   # (G,R) its 90 per cent band, NaN absent
+    arm_sigma_m_hi::Matrix{Float64}
+    sigma_kle_sector::Vector{Float64} # (N) per-sector KLEMS centrals, NaN absent
+    sigma_klem_sector::Vector{Float64}
+    sigma_hm_sector::Vector{Float64}
+    own_flows_yield_r::Matrix{Float64} # (R,R) own_flows_r imputed at the holder's portfolio yield
+    accounts_net_r::Vector{Float64}   # (R) profit income the foreign netting removes
+    portfolio_income::Symbol          # the portfolio form a netting reads
+    income_floor::Symbol              # the spending the rule-income floor funds
+    scale::Float64                    # the monetary divisor load_data applied to the fixture
+end
+
+nregions(d::MacroData) = length(d.regions)
+"Sector indices of region `r`: the cached vector itself, not a copy."
+sectors_in(d::MacroData, r::Int) = d.sectors_r[r]
+_sectors_r(region_of, R::Int) = [findall(==(r), region_of) for r in 1:R]
+
+"Ghosh-forward x Rasmussen-backward essential-input indicator, sectors with positive x0."
+function essential_inputs(A::Matrix{Float64}, x0::Vector{Float64};
+                          threshold = ESSENTIAL_SCORE_THRESHOLD,
+                          coef_threshold = ESSENTIAL_COEF_THRESHOLD)
+    all(x -> isfinite(x) && x >= 0, x0) || error("gross output must be finite and non-negative")
+    act = x0 .> 0
+    any(act) || error("no sector has positive gross output")
+    (any(!iszero, A[.!act, :]) || any(!iszero, A[:, .!act])) &&
+        error("a sector without gross output carries intermediate flows")
+    L = inv(I - A[act, act])
+    bwd = vec(sum(L, dims = 1)); bwd ./= sum(bwd) / length(bwd)
+    fwd = (L * x0[act]) ./ x0[act]; fwd ./= sum(fwd) / length(fwd)
+    ess = falses(length(x0), length(x0))
+    ess[act, act] = ((fwd .* bwd') .> threshold) .& (A[act, act] .> coef_threshold)
+    any(ess) || error("no input was classified as essential")
+    hasin = vec(any(A .> 0, dims = 1))
+    noess = hasin .& .!vec(any(ess, dims = 1))
+    any(noess) && @warn "$(count(noess)) of $(count(hasin)) sectors with intermediate \
+        inputs have no essential input, $(round(100 * sum(x0[noess]) / sum(x0), digits = 1)) \
+        per cent of gross output"
+    return ess
+end
+
+"KLEMS supplier masks by label pattern."
+function klems_masks(sectors::Vector{String})
+    bare = [lowercase(replace(s, r"^[^:\s]+:" => "")) for s in sectors]
+    hit(b, ps, ex) = any(occursin(p, b) for p in ps) && !any(occursin(x, b) for x in ex)
+    e = BitVector([hit(b, ENERGY_PATTERNS, ENERGY_EXCLUDE) for b in bare])
+    m = BitVector([!e[i] && hit(bare[i], MATERIALS_PATTERNS, MATERIALS_EXCLUDE)
+                   for i in eachindex(bare)])
+    return e, m
+end
+
+_region_vec(x::AbstractVector, R) = length(x) == R ? collect(Float64, x) :
+    refuse("per-region vector must have length $R, got $(length(x))")
+_region_vec(x::Real, R) = fill(Float64(x), R)
+
+"Drop intermediate cells below `thresh` and RAS-rebalance survivors to the margins."
+function cutoff_flows(Z0::Matrix{Float64}, thresh::Real)
+    thresh > 0 || return Z0
+    n = size(Z0, 1)
+    rsum = vec(sum(Z0, dims = 2)); csum = vec(sum(Z0, dims = 1))
+    keep = (Z0 ./ max.(csum', eps())) .>= thresh
+    for j in 1:n
+        csum[j] > 0 && !any(@view keep[:, j]) && (keep[argmax(@view Z0[:, j]), j] = true)
+    end
+    for i in 1:n
+        rsum[i] > 0 && !any(@view keep[i, :]) && (keep[i, argmax(@view Z0[i, :])] = true)
+    end
+    Zc = Z0 .* keep
+    converged = false
+    for _ in 1:RAS_MAX_ITER
+        cs = vec(sum(Zc, dims = 1))
+        Zc .*= [cs[j] > 0 ? csum[j] / cs[j] : 1.0 for j in 1:n]'
+        rs = vec(sum(Zc, dims = 2))
+        Zc .*= [rs[i] > 0 ? rsum[i] / rs[i] : 1.0 for i in 1:n]
+        if max(maximum(abs, vec(sum(Zc, dims = 2)) .- rsum),
+               maximum(abs, vec(sum(Zc, dims = 1)) .- csum)) < RAS_TOL
+            converged = true
+            break
+        end
+    end
+    converged || refuse("flow_cutoff = $thresh cannot preserve the benchmark \
+        margins (the pruned matrix is not biproportionally rebalanceable); \
+        use a smaller threshold")
+    return Zc
+end
+
+"LES subsistence shares 1 - eta/|frisch|, eta label-matched and 1 where no label matches."
+function subsistence_shares(sectors::Vector{String}, eta_table::Dict{String,Float64},
+                            frisch::Float64)
+    frisch < 0 || refuse("frisch must be negative")
+    shares = zeros(length(sectors))
+    for (j, s) in enumerate(sectors)
+        bare = lowercase(occursin(":", s) ? split(s, ":"; limit = 2)[2] : s)
+        best_len, eta = -1, 1.0
+        for (k, v) in eta_table
+            if occursin(lowercase(k), bare) && length(k) > best_len
+                best_len, eta = length(k), v
+            end
+        end
+        shares[j] = clamp(1 - eta / abs(frisch), 0.0, 0.95)
+    end
+    return shares
+end
+
+"Load the base-year accounts from `datadir` and calibrate every benchmark quantity."
+function load_data(datadir::AbstractString;
+                   c_other_coef::Union{Real,AbstractVector} = C_OTHER_COEF_DEFAULT,
+                   flow_cutoff::Real = 0.0, savings_rate_by_skill = nothing,
+                   # named sums of the fixture's tiers, each tier in exactly one
+                   skill_groups::Union{Nothing,Vector{Pair{String,Vector{String}}}} = nothing,
+                   les::Bool = false, frisch::Real = FRISCH_DEFAULT,
+                   eta_table::Dict{String,Float64} = LES_SECTOR_ELASTICITIES,
+                   profit_income::Symbol = :residual,
+                   savings_source::Symbol = :inferred,
+                   consumer_tax::Symbol = :auto, consumption_prices::Symbol = :auto,
+                   consumer_tax_split::Symbol = :household,
+                   # a tax rate on spending outside the reported base, or :members, :none
+                   consumer_tax_unreported::Union{Symbol,Real} = :auto,
+                   tax_shed::Symbol = :auto, shed_excess::Symbol = :respread,
+                   tax_sellers::Symbol = :all, factor_split::Symbol = :table,
+                   fuel_coverage::Real = FUEL_COVERAGE_DEFAULT,
+                   accounts_foreign::Symbol = :gross, portfolio_income::Symbol = :auto,
+                   income_floor::Symbol = :basic, scale::Real = 1.0)
+    profit_income in (:auto, :residual, :net_os, :accounts, :accounts_level) ||
+        refuse("unknown profit_income $profit_income")
+    accounts_foreign in (:gross, :net) || refuse("unknown accounts_foreign $accounts_foreign")
+    accounts_foreign === :gross || profit_income in (:accounts, :accounts_level) ||
+        refuse("accounts_foreign = :net needs profit_income = :accounts or :accounts_level")
+    portfolio_income in (:auto, :bilateral, :yield) ||
+        refuse("unknown portfolio_income $portfolio_income")
+    portfolio_income === :auto || accounts_foreign === :net ||
+        refuse("portfolio_income = :$portfolio_income chooses the equity income that \
+            accounts_foreign = :net nets, and :gross nets none; drop it or set \
+            accounts_foreign = :net")
+    portfolio_income === :auto && (portfolio_income = :bilateral)
+    consumer_tax_split in (:household, :final_use) ||
+        refuse("unknown consumer_tax_split $consumer_tax_split")
+    0 <= fuel_coverage <= 1 || refuse("fuel_coverage is a share and must lie in [0, 1]")
+    consumer_tax_unreported isa Real ? 0 <= consumer_tax_unreported < 1 ||
+        refuse("consumer_tax_unreported is a tax rate and must lie in [0, 1)") :
+        consumer_tax_unreported in (:auto, :members, :none) ||
+        refuse("unknown consumer_tax_unreported $consumer_tax_unreported")
+    tax_shed in (:auto, :proportional, :labour, :capital, :accounts) ||
+        refuse("unknown tax_shed $tax_shed")
+    shed_excess in (:respread, :deficit) || refuse("unknown shed_excess $shed_excess")
+    tax_sellers in (:all, :own) || refuse("unknown tax_sellers $tax_sellers")
+    factor_split in (:table, :accounts) || refuse("unknown factor_split $factor_split")
+    consumer_tax in (:auto, :uniform, :regional) ||
+        refuse("unknown consumer_tax $consumer_tax")
+    consumption_prices in (:auto, :purchasers, :basic) ||
+        refuse("unknown consumption_prices $consumption_prices")
+    savings_source in (:auto, :inferred, :data) ||
+        refuse("unknown savings_source $savings_source")
+    haskey(INCOME_FLOOR_SAVING, income_floor) || refuse("unknown income_floor $income_floor")
+    sd, scalars = read_fixture(datadir)
+    sectors = String.(sd.sector)
+    regions = unique(String.(sd.region))
+    region_of = [findfirst(==(r), regions) for r in String.(sd.region)]
+    n, R = length(sectors), length(regions)
+
+    Z0raw = Matrix{Float64}(sd[:, ["Z0:$s" for s in sectors]])
+    Z0 = cutoff_flows(Z0raw, flow_cutoff)
+    fd = sd
+
+    # Physical quantities and rates, read before the monetary rescale.
+    co2_hh = [get(scalars, "co2_hh_$r", 0.0) for r in regions]
+    sav_rate_data_r = [get(scalars, "savings_rate_$r", NaN) for r in regions]
+    inc_tax_rate_r = [get(scalars, "income_tax_rate_$r", NaN) for r in regions]
+    pay_tax_rate_r = [get(scalars, "payroll_tax_rate_$r", NaN) for r in regions]
+    ur_rate_r = [get(scalars, "unemployment_rate_$r", NaN) for r in regions]
+    ur_rate_rk = [get(scalars, "unemployment_rate_$(t)_$r", NaN) for r in regions, t in SKILLS]
+    ur_floor_k = [get(scalars, "unemployment_floor_$t", NaN) for t in SKILLS]
+    benefit_rate_r = [get(scalars, "benefit_rate_$r", NaN) for r in regions]
+    inc_tax_take_r = [get(scalars, "income_tax_take_rate_$r", NaN) for r in regions]
+    savings_source == :data && all(isnan, sav_rate_data_r) &&
+        refuse("savings_source = :data needs observed savings rates, absent from this dataset")
+
+    fdmat(pfx) = reduce(hcat, [Float64.(fd[!, "$(pfx)_$(r)"]) for r in regions])
+    cons0 = fdmat("cons")
+    gov_r = fdmat("gov")
+    inv_r = fdmat("inv")
+    invnt_r = fdmat("invnt")
+    hhco2 = hasproperty(sd, Symbol("hhco2_$(regions[1])")) ? fdmat("hhco2") : zeros(n, R)
+    hasfuel = hasproperty(sd, Symbol("hhfuel_$(regions[1])"))
+    hasfuel || all(iszero, hhco2) ||
+        error("the fixture places household CO2 by row without the fuel purchases it rides")
+    hhfuel = hasfuel ? fdmat("hhfuel") : zeros(n, R)
+    all(0 .<= hhfuel .<= max.(cons0, 0.0) .* (1 + 1e-9)) ||
+        error("the fixture's household fuel purchases fall outside its purchases")
+    cons_fuel_sh = ifelse.(cons0 .> 0, hhfuel ./ max.(cons0, eps()), 0.0)
+    expm = fdmat("exp")
+    exp0 = vec(sum(expm, dims = 2))
+    outs = [c[6:end] for c in names(sd) if startswith(c, "cons_") && !(c[6:end] in regions)]
+    all(o -> haskey(scalars, "fd_imports_households_$o"), outs) || error("the fixture carries \
+        the purchases of $(join(outs, ", ")) without their purchases outside the system")
+    fdo(p) = reduce(hcat, [Float64.(fd[!, "$(p)_$o"]) for o in outs]; init = zeros(n, 0))
+    cons_o, gov_o, inv_o = fdo("cons"), fdo("gov"), fdo("inv")
+
+    l0 = Float64.(sd.l0)
+    l0_skill = reduce(hcat, [Float64.(sd[!, "l0_$t"]) for t in SKILLS])
+    cap0 = Float64.(sd.cap0)
+    tax0 = Float64.(sd.tax0)
+    imp0 = Float64.(sd.imp0)
+    emp0_skill = hasproperty(sd, Symbol("emp_$(SKILLS[1])")) ?
+        reduce(hcat, [Float64.(sd[!, "emp_$t"]) for t in SKILLS]) : zeros(n, length(SKILLS))
+    hours0_skill = hasproperty(sd, Symbol("hours_$(SKILLS[1])")) ?
+        reduce(hcat, [Float64.(sd[!, "hours_$t"]) for t in SKILLS]) : zeros(n, length(SKILLS))
+    skills = copy(SKILLS)
+    if skill_groups !== nothing
+        skills, gix = _skill_groups(skill_groups, SKILLS)
+        heads = [sum(emp0_skill[region_of .== r, k]) for r in 1:R, k in eachindex(SKILLS)]
+        ur_rate_rk = _group_rates(ur_rate_rk, heads, gix)
+        ur_floor_k = [minimum(ur_floor_k[c]) for c in gix]
+        l0_skill, emp0_skill, hours0_skill =
+            _regroup.((l0_skill, emp0_skill, hours0_skill), Ref(gix))
+    end
+    gas(c) = hasproperty(sd, c) ? Float64.(sd[!, c]) : zeros(n)
+    co2 = gas(:co2)
+    ch4 = gas(:ch4); n2o = gas(:n2o); sf6 = gas(:sf6); hfc = gas(:hfc); pfc = gas(:pfc)
+    qcarb = hasproperty(sd, Symbol("qcarb:$(sectors[1])")) ?
+        Matrix{Float64}(sd[:, ["qcarb:$s" for s in sectors]]) : zeros(n, n)
+    # each surviving cell keeps its content, so a rebalanced column's carbon moves with it
+    flow_cutoff > 0 && (qcarb .*= Z0 ./ max.(Z0raw, eps()))
+    net_os0 = hasproperty(sd, :net_os0) ? Float64.(sd.net_os0) : zeros(n)
+    col(c) = hasproperty(sd, Symbol(c)) ? Float64.(sd[!, c]) : fill(NaN, n)
+    armcols(p) = reduce(hcat, [col("$(p)_$r") for r in regions])
+    arm_m, arm_lo, arm_hi = armcols.(("arm_sigma_m", "arm_sigma_m_lo", "arm_sigma_m_hi"))
+    kle_s, klem_s, hm_s = col.(("klems_sigma_kle_sector", "klems_sigma_klem_sector",
+                               "klems_sigma_hm_sector"))
+    cfc0 = hasproperty(sd, :cfc0) ? Float64.(sd.cfc0) : zeros(n)
+    profit_income in (:net_os, :accounts, :accounts_level) && all(iszero, net_os0) &&
+        refuse("profit_income = :$profit_income needs net operating surplus, absent from this dataset")
+    if profit_income == :auto && all(iszero, net_os0)
+        @warn "profit_income = :auto: no net operating surplus in this dataset; \
+            using the column residual" maxlog = 1
+        profit_income = :residual
+    end
+    profit_income == :auto && (profit_income = :net_os)
+    if savings_source == :auto && all(isnan, sav_rate_data_r)
+        @warn "savings_source = :auto: no observed savings rate in this dataset; \
+            using the inferred rate" maxlog = 1
+        savings_source = :inferred
+    end
+    savings_source == :auto && (savings_source = :data)
+    savings_source == :data && savings_rate_by_skill !== nothing &&
+        refuse("savings_rate_by_skill and the observed savings rate both set the rate; \
+            choose one, or set savings_source = :inferred")
+
+    # column residual is profits, so a corrupted value-added column fails loudly here
+    x0 = vec(sum(Z0, dims = 2)) .+ vec(sum(cons0, dims = 2)) .+ vec(sum(gov_r, dims = 2)) .+
+         vec(sum(inv_r, dims = 2)) .+ vec(sum(invnt_r, dims = 2)) .+ exp0
+
+    # Drop empty MRIO cells so A = Z0/x0' stays finite; cut and VA check are in fixture units.
+    keep = x0 .> ACTIVE_OUTPUT_THRESHOLD
+    all(>=(0), hhco2) || error("the fixture places negative household CO2 on a row")
+    all(iszero, hhco2[(cons0 .<= 0) .| .!keep]) ||
+        error("the fixture places household CO2 on a row the household does not buy")
+    all(iszero, hhco2[hhfuel .<= 0]) ||
+        error("the fixture places household CO2 on a purchase holding no fuel")
+    all(vec(sum(hhco2, dims = 1)) .<= co2_hh .* (1 + 1e-9)) ||
+        error("the fixture's household CO2 by row exceeds co2_hh")
+    if !all(keep)
+        sectors = sectors[keep]; region_of = region_of[keep]
+        Z0 = Z0[keep, keep]; cons0 = cons0[keep, :]
+        gov_r = gov_r[keep, :]; inv_r = inv_r[keep, :]; invnt_r = invnt_r[keep, :]
+        cons_o = cons_o[keep, :]; gov_o = gov_o[keep, :]; inv_o = inv_o[keep, :]
+        exp0 = exp0[keep]
+        l0 = l0[keep]; l0_skill = l0_skill[keep, :]; cap0 = cap0[keep]
+        tax0 = tax0[keep]; imp0 = imp0[keep]; x0 = x0[keep]
+        emp0_skill = emp0_skill[keep, :]; hours0_skill = hours0_skill[keep, :]
+        co2 = co2[keep]; qcarb = qcarb[keep, keep]; ch4 = ch4[keep]; n2o = n2o[keep]
+        hhco2 = hhco2[keep, :]; cons_fuel_sh = cons_fuel_sh[keep, :]
+        sf6 = sf6[keep]; hfc = hfc[keep]; pfc = pfc[keep]
+        net_os0 = net_os0[keep]; cfc0 = cfc0[keep]
+        arm_m = arm_m[keep, :]; arm_lo = arm_lo[keep, :]; arm_hi = arm_hi[keep, :]
+        kle_s = kle_s[keep]; klem_s = klem_s[keep]; hm_s = hm_s[keep]
+        n = length(sectors)
+    end
+
+    # a merged region carries its publishing members' contents only above the coverage floor
+    thin = [r for r in regions if get(scalars, "fuel_coverage_$r", 1.0) < fuel_coverage]
+    for r in thin
+        qcarb[:, region_of .== findfirst(==(r), regions)] .= 0.0
+    end
+    # the fuel account cannot claim more than the sector is measured to emit
+    fuelsum = vec(sum(qcarb, dims = 1))
+    over = fuelsum .> co2
+    if any(over)
+        ix = findall(over)
+        ratio = fuelsum[ix] ./ max.(co2[ix], eps())
+        worst = ix[partialsortperm(ratio, 1:min(3, length(ix)), rev = true)]
+        qcarb[:, over] .*= (co2[over] ./ fuelsum[over])'
+        @warn "fuel carbon exceeds measured CO2 in $(count(over)) sectors, rescaled; \
+            the worst are $(join(sectors[worst], ", "))" maxlog = 1
+    end
+
+    profits0 = x0 .- vec(sum(Z0, dims = 1)) .- imp0 .- l0 .- cap0 .- tax0
+    maximum(abs.(profits0)) <= VA_IDENTITY_TOLERANCE ||
+        error("value-added identity violated: max residual = $(maximum(abs.(profits0)))")
+
+    # Uniform monetary scaling; the equilibrium is scale-invariant, PATH conditions better.
+    if scale != 1
+        Z0 ./= scale; x0 ./= scale; profits0 ./= scale; cons0 ./= scale
+        gov_r ./= scale; inv_r ./= scale; invnt_r ./= scale; exp0 ./= scale
+        cons_o ./= scale; gov_o ./= scale; inv_o ./= scale
+        l0 ./= scale; l0_skill ./= scale; cap0 ./= scale; tax0 ./= scale; imp0 ./= scale
+        net_os0 ./= scale; cfc0 ./= scale   # monetary; physical satellites keep their units
+        scalars = Dict(k => v / scale for (k, v) in scalars)
+    end
+    own_flows_r = [r == x ? 0.0 : get(scalars, "own_flows_$(r)_$(x)", NaN)
+                   for r in regions, x in regions]
+    own_flows_yield_r = [r == x ? 0.0 : get(scalars, "own_flows_yield_$(r)_$(x)", NaN)
+                         for r in regions, x in regions]
+    yld = portfolio_income === :yield
+    own_net = yld ? own_flows_yield_r : own_flows_r
+    own_in_r = [get(scalars, "own_flows$(yld ? "_yield" : "")_in_$r", 0.0) for r in regions]
+    nin = [r for r in 1:R if yld && haskey(scalars, "own_flows_in_$(regions[r])") &&
+                             !haskey(scalars, "own_flows_yield_in_$(regions[r])")]
+    alt = yld && all(isfinite, own_flows_r) ? "portfolio_income = :bilateral" :
+          "accounts_foreign = :gross"
+    self = [r for r in regions
+            if any(haskey(scalars, "own_flows_$(v)$(r)_$(r)") for v in ("", "yield_"))]
+    isempty(self) || error("a region cannot receive equity income from itself, and the fixture \
+        carries a flow of $(join(self, ", ")) from itself")
+    accounts_r = [get(scalars, "$(k)_$(r)", NaN) for r in regions, k in ACCOUNT_ITEMS]
+    profit_income in (:accounts, :accounts_level) && all(isnan, accounts_r) &&
+        refuse("profit_income = :$profit_income needs the sector accounts, absent from this dataset")
+    ctax_tot = scalars["consumer_taxes_total"]
+    # a legacy world import scalar is apportioned by the category's expenditure shares
+    posshare(v) = (s = [sum(x for x in c if x > 0; init = 0.0) for c in eachcol(v)];
+                   t = sum(s); t > 0 ? s ./ t : zeros(R))
+    function mvec(cat, share)
+        any(startswith(k, "fd_imports_$(cat)_") for k in keys(scalars)) &&
+            return [get(scalars, "fd_imports_$(cat)_$r", 0.0) for r in regions]
+        return get(scalars, "fd_imports_$cat", 0.0) .* share
+    end
+    ctot = sum(cons0)
+    cshare = [sum(cons0[:, r]) for r in 1:R] ./ max(ctot, 1e-9)
+    m_c0 = mvec("households", cshare) .+ mvec("npish", cshare)
+    m_g0 = mvec("government", posshare(gov_r))
+    m_i0 = mvec("investment", posshare(inv_r))
+    m_n0 = mvec("inventories", posshare(invnt_r))
+    mo(c) = Float64[get(scalars, "fd_imports_$(c)_$o", 0.0) for o in outs]
+    rx, Rx = [regions; outs], R + length(outs)
+    cx, gx, vx = [cons0 cons_o], [gov_r gov_o], [inv_r inv_o]
+    mcx, mgx, mix = [m_c0; mo("households") .+ mo("npish")], [m_g0; mo("government")],
+                    [m_i0; mo("investment")]
+    hasct = any(haskey(scalars, "consumer_taxes_$r") for r in regions)
+    consumer_tax == :auto && !hasct &&
+        @warn "consumer_tax = :auto: no per-region consumer taxes in this dataset; using \
+            the uniform world rate" maxlog = 1
+    consumer_tax == :auto && (consumer_tax = hasct ? :regional : :uniform)
+    consumer_tax == :uniform || hasct ||
+        refuse("consumer_tax = $consumer_tax needs per-region consumer taxes, absent from \
+            this dataset")
+    purch = haskey(scalars, "purchasers_prices")
+    consumption_prices == :auto && !purch &&
+        @warn "consumption_prices = :auto: this dataset does not declare its household \
+            column at purchasers' prices; taking it at basic prices" maxlog = 1
+    consumption_prices == :auto && (consumption_prices = purch ? :purchasers : :basic)
+    consumption_prices == :purchasers && !purch &&
+        refuse("consumption_prices = :purchasers needs the household column declared at \
+            purchasers' prices, which this dataset does not")
+    gross = consumption_prices == :purchasers
+    unrep = consumer_tax_unreported === :auto ?
+            (consumer_tax === :regional ? :members : :none) : consumer_tax_unreported
+    consumer_tax === :uniform && consumer_tax_unreported !== :auto &&
+        refuse("consumer_tax_unreported = $unrep taxes the spending outside a region's \
+            reported base, and consumer_tax = :uniform reads no per-region base; drop it or \
+            set consumer_tax = :regional")
+    ctax0, tc0 = _consumer_tax(consumer_tax, unrep, ctax_tot,
+                               [sum(cx[:, r]) + mcx[r] for r in 1:Rx], scalars, rx, gross,
+                               consumer_tax_unreported !== :auto)
+    tg0, ti0, tgov, tinv = zeros(Rx), zeros(Rx), zeros(Rx), zeros(Rx)
+    if consumer_tax_split == :final_use
+        gross || refuse("consumer_tax_split = :final_use deflates the public columns, which are \
+            recorded gross only where the dataset declares purchasers' prices")
+        lv(k, r) = get(scalars, "product_tax_$(k)_$r", NaN)
+        have = [all(!isnan(lv(k, r)) for k in ("hh", "gov", "inv")) &&
+                any(lv(k, r) > 0 for k in ("hh", "gov", "inv")) for r in rx]
+        any(have) || refuse("consumer_tax_split = :final_use needs positive product-tax levels \
+            by final use, absent from this dataset")
+        pooled = [sum(max(lv(k, rx[r]), 0.0) for r in 1:Rx if have[r])
+                  for k in ("hh", "gov", "inv")]
+        miss = rx[.!have]
+        isempty(miss) || @warn "consumer_tax_split = :final_use: no product-tax split for \
+            $(join(miss, ", ")); imputing the publishing regions' shares" maxlog = 1
+        gb = [sum(x for x in gx[:, r] if x > 0; init = 0.0) + mgx[r] for r in 1:Rx]
+        ib = [sum(x for x in vx[:, r] if x > 0; init = 0.0) + mix[r] for r in 1:Rx]
+        for r in 1:Rx
+            lvls = have[r] ? [max(lv(k, rx[r]), 0.0) for k in ("hh", "gov", "inv")] : pooled
+            sh = lvls ./ sum(lvls)
+            tgov[r], tinv[r] = sh[2] * ctax0[r], sh[3] * ctax0[r]
+            tg0[r], ti0[r] = tgov[r] / max(gb[r], 1e-9), tinv[r] / max(ib[r], 1e-9)
+            tc0[r] *= sh[1]
+        end
+        bad = rx[(tg0 .>= 1) .| (ti0 .>= 1)]
+        isempty(bad) || error("the product tax on a public column of $(join(bad, ", ")) is \
+            not below its recorded value")
+    end
+    tco, tgo, tio = tc0[R+1:end], tg0[R+1:end], ti0[R+1:end]
+    ctax0, tc0, tg0, ti0, tgov, tinv = (v[1:R] for v in (ctax0, tc0, tg0, ti0, tgov, tinv))
+    tax_shed === :auto || gross || refuse("tax_shed = :$tax_shed splits the consumption tax \
+            that a household column at purchasers' prices sheds, and this one is at basic prices")
+    shed_excess === :respread || gross || refuse("shed_excess = :$shed_excess books the tax a \
+            purchasers'-price column sheds beyond a seller's factor income, and this one is at \
+            basic prices")
+    tax_sellers === :all || gross || refuse("tax_sellers = :$tax_sellers places the consumption \
+            tax a purchasers'-price column sheds on its region's own sellers, and this one is at \
+            basic prices")
+    ik, il = (findfirst(==(k), ACCOUNT_ITEMS) for k in (:tot_gross_os, :tot_comp))
+    hasacc = [isfinite(accounts_r[r, ik]) && isfinite(accounts_r[r, il]) for r in 1:R]
+    tax_shed === :accounts && !any(hasacc) && refuse("tax_shed = :accounts needs the total \
+            gross operating surplus and compensation of employees, absent from this dataset")
+    factor_split === :accounts && !any(hasacc) && refuse("factor_split = :accounts needs the \
+            total gross operating surplus and compensation of employees, absent from this dataset")
+    tax_shed === :auto &&
+        (tax_shed = TAX_SHED_AUTO === :accounts && !any(hasacc) ? :proportional : TAX_SHED_AUTO)
+    if gross
+        # :all taxes each cell at its buyer's rate, :own puts each region's take on its own sellers
+        ext = tax_sellers === :all && !isempty(outs)
+        own = region_of .== (1:R)'
+        Cs = tax_sellers === :own ?
+             (cons0 .* own, max.(gov_r, 0.0) .* own, max.(inv_r, 0.0) .* own) :
+             ext ? ([cx; mcx'], [max.(gx, 0.0); mgx'], [max.(vx, 0.0); mix']) :
+             (cons0, max.(gov_r, 0.0), max.(inv_r, 0.0))
+        ts = tax_sellers === :own ? map((T, C) -> T ./ max.(vec(sum(C, dims = 1)), 1e-9),
+                                        (ctax0 .- tgov .- tinv, tgov, tinv), Cs) :
+             ext ? ([tc0; tco], [tg0; tgo], [ti0; tio]) : (tc0, tg0, ti0)
+        bad = tax_sellers === :own ? regions[vec(any(reduce(hcat, ts) .>= 1, dims = 2))] : String[]
+        isempty(bad) || error("the consumption tax of $(join(bad, ", ")) is not below its \
+            purchases from its own sellers")
+        vat = (Cs[1] * ts[1] .+ Cs[2] * ts[2] .+ Cs[3] * ts[3])[1:n]
+        va = l0 .+ max.(cap0, 0.0)
+        over = vat .> va
+        shed_excess === :deficit && !any(over) && refuse("shed_excess = :deficit books the tax a \
+            seller sheds beyond its factor income, and no seller here sheds more than its factor \
+            income; drop it")
+        capped = falses(length(va))
+        Ds = map((C, t) -> C .* t', Cs, ts)
+        if shed_excess === :respread && any(over)
+            @warn "the consumption tax on household sales exceeds factor income in \
+                $(count(over)) sector(s) \
+                $(tax_sellers === :own ? "on each region's own sellers" : "at the column rates"), \
+                e.g. $(join(first(sectors[over], 3), ", ")); it is re-spread within each \
+                buyer's column, and the sellers it caps keep no factor income" maxlog = 1
+            Ds, capped = _respread(Cs, ts, ext ? [va; Inf] : va, RAS_TOL / scale,
+                                   ext ? rx : regions)
+            capped = capped[1:n]
+            vat = (vec(sum(Ds[1], dims = 2)) .+ vec(sum(Ds[2], dims = 2)) .+
+                   vec(sum(Ds[3], dims = 2)))[1:n]
+            cons0 .-= Ds[1][1:n, 1:R]; gov_r .-= Ds[2][1:n, 1:R]; inv_r .-= Ds[3][1:n, 1:R]
+        else
+            any(over) && @warn "the consumption tax on household sales exceeds factor income in \
+                $(count(over)) sector(s), e.g. $(join(first(sectors[over], 3), ", ")); the \
+                excess is a negative production tax" maxlog = 1
+            if tax_sellers === :all && !ext
+                gov_r .= ifelse.(gov_r .> 0, gov_r .* (1 .- tg0)', gov_r)
+                inv_r .= ifelse.(inv_r .> 0, inv_r .* (1 .- ti0)', inv_r)
+                cons0 .*= (1 .- tc0)'
+            else
+                cons0 .-= Ds[1][1:n, 1:R]; gov_r .-= Ds[2][1:n, 1:R]; inv_r .-= Ds[3][1:n, 1:R]
+            end
+        end
+        if ext
+            m_c0 .-= Ds[1][n + 1, 1:R]; m_g0 .-= Ds[2][n + 1, 1:R]; m_i0 .-= Ds[3][n + 1, 1:R]
+            exp0 .-= vec(sum(Ds[1][1:n, R+1:end] .+ Ds[2][1:n, R+1:end] .+ Ds[3][1:n, R+1:end],
+                             dims = 2))
+        elseif tax_sellers === :all
+            m_c0 .*= 1 .- tc0; m_g0 .*= 1 .- tg0; m_i0 .*= 1 .- ti0
+        end
+        # a capped seller sheds its whole factor income, whatever the fit's or the split's last bits
+        shed = ifelse.(capped, va, min.(vat, va))
+        f = ifelse.(capped, 0.0, 1 .- shed ./ max.(va, 1e-9))
+        fl, fk = tax_shed === :proportional ? (f, f) :
+                 _shed_factors(tax_shed, f, shed, l0, cap0, max.(cap0 .+ profits0, 0.0),
+                               _sectors_r(region_of, R), accounts_r[:, ik], accounts_r[:, il],
+                               regions)
+        fl, fk = ifelse.(capped, 0.0, fl), ifelse.(capped, 0.0, fk)
+        nf = ifelse.(cap0 .> 0, fk, 1.0)             # the capital satellites follow cap0
+        l0 .*= fl; l0_skill .*= fl; net_os0 .*= nf; cfc0 .*= nf
+        cap0 .= ifelse.(cap0 .> 0, cap0 .* fk, cap0)
+        x0 .-= vat
+        profits0 = x0 .- vec(sum(Z0, dims = 1)) .- imp0 .- l0 .- cap0 .- tax0
+    end
+
+    kd0 = cap0 .+ profits0
+    tax_floor0 = min.(kd0, 0.0)        # rounding residuals, and the shed excess under :deficit
+    tax0 = tax0 .+ tax_floor0
+    kd0 = max.(kd0, 0.0)
+    profits0 = kd0 .- cap0
+    sectors_r = _sectors_r(region_of, R)
+    if factor_split === :accounts
+        miss = regions[.!hasacc]
+        isempty(miss) || @warn "factor_split = :accounts: no total-economy accounts for \
+            $(join(miss, ", ")); keeping the table's split there" maxlog = 1
+        comp, gos = accounts_r[:, il], accounts_r[:, ik]
+        lsh = comp ./ (comp .+ gos)
+        bad = regions[hasacc .& .!(0 .< lsh .< 1)]
+        isempty(bad) || refuse("factor_split = :accounts sets labour's share of factor income to \
+            compensation over compensation plus gross operating surplus, which lies outside \
+            (0, 1) in $(join(bad, ", "))")
+        _split_factors!(l0, l0_skill, kd0, cap0, net_os0, cfc0, sectors_r, lsh)
+        profits0 = kd0 .- cap0
+    end
+    ty0 = tax0 ./ x0
+    A = Z0 ./ x0'
+
+    # Per-region household calibration.
+    nu = _region_vec(c_other_coef, R)
+    all(x -> 0 <= x < 1, nu) || refuse("c_other_coef must lie in [0, 1), got $nu")
+    c0_r = zeros(R); bhi_r = zeros(R); wedge_r = zeros(R); pish_r = zeros(R)
+    floored = String[]
+    sav_rate_r = zeros(R); sav_rate_given = fill(false, R); accounts_net_r = zeros(R)
+    savinv0_r = zeros(R); borrow0_r = zeros(R)
+    theta_r = zeros(n, R)
+    for r in 1:R
+        J = sectors_r[r]
+        # gross of the tc0 wedge, so the CA tax identity holds per region
+        c0_r[r] = (sum(cons0[:, r]) + m_c0[r]) / (1 - tc0[r])
+        theta_r[:, r] = cons0[:, r] ./ max(sum(cons0[:, r]), 1e-9)
+        # rule income l + Pi; the CGE budget also receives cap0, and :net_os adds no income
+        acc = profit_income in (:accounts, :accounts_level) ?
+              _accounts_num(accounts_r[r, :], own_net[r, :], own_in_r[r], regions[r],
+                            profit_income, accounts_foreign == :net, portfolio_income, alt) :
+              nothing
+        acc === nothing && filter!(!=(r), nin)
+        kd = sum(kd0[J])
+        prof = acc === nothing ? (profit_income == :residual ? sum(profits0[J]) :
+                                  clamp(sum(net_os0[J]), 0.0, kd)) :
+               profit_income == :accounts ?
+               _trunc(acc.num / acc.tot, 1.0, regions[r], profit_income) * kd :
+               _trunc(acc.num, kd, regions[r], profit_income)
+        # what the netting removes from the profit income, after the truncation
+        acc === nothing || (accounts_net_r[r] = (profit_income == :accounts ?
+            clamp((acc.num + acc.foreign) / acc.tot, 0.0, 1.0) * kd :
+            clamp(acc.num + acc.foreign, 0.0, kd)) - prof)
+        bhi_prod = sum(l0[J]) + prof
+        pish_r[r] = kd > 0 ? prof / kd : 0.0
+        fl = (income_floor, sum(cons0[:, r]), sum(cons0[:, r]) + m_c0[r], sum(cons0[J, r]),
+              c0_r[r], nu[r])
+        sr = nothing
+        if savings_rate_by_skill !== nothing
+            sum(l0_skill) > 0 ||
+                refuse("skill-stratified savings need l0_by_skill, absent from this dataset")
+            lsk = vec(sum(l0_skill[J, :], dims = 1))
+            phi = sum(lsk) > 0 ? lsk ./ sum(lsk) : fill(1 / length(skills), length(skills))
+            srk = savings_rate_by_skill isa AbstractMatrix ?
+                  Float64.(savings_rate_by_skill[r, :]) :
+                  Float64.(savings_rate_by_skill)
+            length(srk) == length(skills) ||
+                refuse("savings_rate_by_skill needs $(length(skills)) tiers, or an \
+                    (R, $(length(skills))) matrix")
+            sr = clamp(1 - sum((1 .- srk) .* phi), 0.0, 0.999)
+        end
+        if savings_source == :data && !isnan(sav_rate_data_r[r])
+            sr = clamp(sav_rate_data_r[r], 0.0, 1 - 1e-9)
+        elseif savings_source == :data
+            @warn "savings_source = :data: no observed rate for $(regions[r]); \
+                using the inferred rate"
+        end
+        sr === nothing && bhi_prod < _rule_floor(fl...) && push!(floored, regions[r])
+        bhi_r[r], wedge_r[r], sav_rate_r[r] = _household_calib(fl..., bhi_prod, sr)
+        sav_rate_given[r] = sr !== nothing
+        sav = sum(l0[J]) + sum(kd0[J]) - c0_r[r]
+        savinv0_r[r] = max(sav, 0.0)
+        borrow0_r[r] = max(-sav, 0.0)
+    end
+
+    isempty(nin) || refuse("portfolio_income = :yield reads the equity income from externalised \
+        regions at the holder's yield, and the fixture carries it for $(join(regions[nin], ", ")) \
+        only as recorded; set $alt")
+    accounts_foreign === :net && all(iszero, accounts_net_r) &&
+        refuse("accounts_foreign = :net nets no equity income from abroad here, since no region \
+            with the accounts' household receipt receives any that the share's truncation \
+            leaves; drop it")
+
+    isempty(floored) || savings_source == :data ||
+        @warn "production income is below the consumption floor in \
+            $(join(floored, ", ")), so $(INCOME_FLOOR_SAVING[income_floor])"
+
+    g0 = sum(gov_r) + sum(m_g0) + sum(tgov)    # the recorded columns, gross of their tax
+    i0 = sum(inv_r) + sum(m_i0) + sum(tinv)
+    n0 = sum(invnt_r) + sum(m_n0)
+    xtot = sum(exp0)
+    govdef0 = g0 - (sum(tax0) + sum(ctax0))
+
+    gamma0 = zeros(n, R)
+    if les
+        shares = subsistence_shares(sectors, eta_table, Float64(frisch))
+        gamma0 = shares .* cons0
+    end
+
+    strip_region(s) = occursin(":", s) ? split(s, ":"; limit = 2)[2] : s
+    ubase = unique(strip_region.(sectors))
+    bidx = Dict(b => i for (i, b) in enumerate(ubase))
+    base_of = [bidx[strip_region(s)] for s in sectors]
+
+    return MacroData(sectors, regions, region_of, Z0, x0, l0, l0_skill, kd0,
+                     tax0, tax_floor0, imp0, ty0, cons0, gov_r, inv_r, invnt_r, exp0, ctax0,
+                     m_c0, m_g0, m_i0, m_n0, tc0, tg0, ti0, c0_r, theta_r, bhi_r, wedge_r,
+                     pish_r, sav_rate_r, sav_rate_given, nu, savinv0_r, borrow0_r, g0,
+                     i0, n0, govdef0,
+                     xtot, essential_inputs(A, x0), klems_masks(sectors)...,
+                     gamma0, base_of, co2, qcarb, ch4, n2o, sf6, hfc, pfc, co2_hh, hhco2,
+                     cons_fuel_sh,
+                     emp0_skill, hours0_skill, net_os0, cfc0, sav_rate_data_r,
+                     inc_tax_rate_r, pay_tax_rate_r, ur_rate_r, ur_rate_rk, ur_floor_k,
+                     own_flows_r,
+                     accounts_r, sectors_r, skills, own_in_r, benefit_rate_r, inc_tax_take_r,
+                     _per_good.((arm_m, arm_lo, arm_hi), Ref(base_of))..., kle_s, klem_s, hm_s,
+                     own_flows_yield_r, accounts_net_r, portfolio_income, income_floor,
+                     Float64(scale))
+end
+
+"Labour and capital factors shedding `v`, capital taking a regional share of each sector's shed."
+function _shed_factors(mode, f, v, l0, cap0, kd, sectors_r, gos, comp, regions)
+    fl, fk = copy(f), copy(f)
+    prop = String[]
+    for (r, J) in enumerate(sectors_r)
+        S = sum(v[J]; init = 0.0)
+        S > 0 || continue
+        K, L = sum(kd[J]), sum(l0[J])
+        if mode === :accounts
+            gk, gl = max(K - gos[r], 0.0), max(L - comp[r], 0.0)
+            if !(isfinite(gk + gl) && gk + gl > 0)
+                isfinite(gk + gl) && push!(prop, regions[r])
+                continue
+            end
+            sk = gk + gl >= S ? gk / (gk + gl) : (gk + (S - gk - gl) * K / (K + L)) / S
+        else
+            sk = mode === :capital ? 1.0 : 0.0
+        end
+        for j in J
+            # the per-sector cap at value added spills the excess to the other factor
+            k = min(sk * v[j], max(cap0[j], 0.0))
+            l = min(v[j] - k, max(l0[j], 0.0))
+            k = v[j] - l
+            fl[j] = 1 - l / max(l0[j], 1e-9)
+            fk[j] = cap0[j] > 0 ? 1 - k / cap0[j] : 1.0
+        end
+    end
+    isempty(prop) || @warn "tax_shed = :accounts: table factor income is at or below the \
+        accounts in $(join(prop, ", ")); shedding proportionally there" maxlog = 1
+    return fl, fk
+end
+
+"Factor income moved proportionally within each region's sectors until labour's share is `s[r]`."
+function _split_factors!(l0, l0_skill, kd0, cap0, net_os0, cfc0, sectors_r, s)
+    for (r, J) in enumerate(sectors_r)
+        L, K = sum(l0[J]), sum(kd0[J])
+        dl = s[r] * (L + K) - L
+        isfinite(dl) && dl != 0 || continue
+        w = vec(sum(l0_skill[J, :], dims = 1))
+        w ./= max(sum(w), 1e-9)
+        cs = sum(cfc0[J]) / max(K, 1e-9)
+        for j in J
+            l, k = l0[j], kd0[j]
+            m = dl > 0 ? dl / K * k : dl / L * l
+            l0[j] += m; kd0[j] -= m
+            if l > 0
+                l0_skill[j, :] .*= l0[j] / l
+            elseif m > 0
+                l0_skill[j, :] .= m .* w
+            end
+            if k > 0
+                f = kd0[j] / k
+                cap0[j] *= f; net_os0[j] *= f; cfc0[j] *= f
+            elseif m < 0
+                cap0[j] = kd0[j]; cfc0[j] = cs * kd0[j]; net_os0[j] = kd0[j] - cfc0[j]
+            end
+        end
+    end
+end
+
+"Tax on cells `Cs` at column rates `ts`, re-placed until no row exceeds `va`, and the rows capped."
+function _respread(Cs, ts, va, tol, regions)
+    R = length(ts[1])
+    C = reduce(hcat, Cs)
+    neg = vec(any(<(0), C, dims = 1))
+    any(neg) && refuse("re-spreading the consumption tax needs non-negative purchases, and a \
+        column of $(join(unique(regions[mod1.(findall(neg), R)]), ", ")) carries a negative \
+        one; set shed_excess = :deficit")
+    capped = falses(length(va))
+    D = reduce(hcat, [c .* t' for (c, t) in zip(Cs, ts)])
+    T = vec(sum(D, dims = 1))
+    for _ in 1:RAS_MAX_ITER
+        cs = vec(sum(D, dims = 1))
+        lost = iszero.(cs) .& .!iszero.(T)
+        any(lost) && refuse("the consumption tax of \
+            $(join(unique(regions[mod1.(findall(lost), R)]), ", ")) falls in a column only on \
+            sellers with no factor income, so the column cannot hold it; set shed_excess = \
+            :deficit")
+        D .*= (T ./ ifelse.(iszero.(cs), 1.0, cs))'
+        s = vec(sum(D, dims = 2))
+        hi = s .> va .+ tol
+        if !any(hi)
+            bad = vec(any((D .>= C) .& (C .> 0), dims = 1))
+            any(bad) && refuse("re-spreading the consumption tax of \
+                $(join(unique(regions[mod1.(findall(bad), R)]), ", ")) within its buyers' \
+                columns taxes a purchase at its whole value or beyond; set shed_excess = :deficit")
+            return ntuple(k -> D[:, (k - 1) * R + 1:k * R], length(Cs)), capped
+        end
+        D[hi, :] .*= va[hi] ./ s[hi]
+        capped .|= hi
+    end
+    refuse("the consumption tax cannot be re-spread within its buyers' columns so that no seller \
+        sheds more than its factor income, because the fit does not converge in $RAS_MAX_ITER \
+        rounds; set shed_excess = :deficit")
+end
+
+"(G,R) values of a per-row column keyed on the row's base good, equal across its origins."
+function _per_good(m::Matrix{Float64}, base_of::Vector{Int})
+    out = [m[findfirst(==(g), base_of), r] for g in 1:maximum(base_of), r in axes(m, 2)]
+    all(isnan(out[base_of[i], r]) ? isnan(m[i, r]) : isapprox(m[i, r], out[base_of[i], r])
+        for i in axes(m, 1), r in axes(m, 2)) ||
+        error("a per-product origin elasticity differs across the origins of its base good")
+    return out
+end
+
+"Fixture tier indices per named group, in order; every tier falls in exactly one."
+function _skill_groups(groups, tiers::Vector{String})
+    names = [String(first(g)) for g in groups]
+    mem = reduce(vcat, [String.(last(g)) for g in groups]; init = String[])
+    allunique(names) && all(!isempty, last.(groups)) ||
+        refuse("skill_groups needs distinct group names and a tier in every group")
+    sort(mem) == sort(tiers) ||
+        refuse("skill_groups covers $(join(sort(mem), ", ")) against the fixture's \
+            $(join(tiers, ", ")); every tier must fall in exactly one group")
+    return names, [[findfirst(==(t), tiers) for t in String.(last(g))] for g in groups]
+end
+
+_regroup(m, ix) = reduce(hcat, [vec(sum(m[:, c], dims = 2)) for c in ix];
+                         init = Matrix{Float64}(undef, size(m, 1), 0))
+
+"Group rates over labour forces e/(1-u), NaN where a member's rate is NaN or the heads are zero."
+_group_rates(u, e, ix) = [any(isnan, u[r, c]) || iszero(sum(e[r, c])) ? NaN :
+                          (a = e[r, c] ./ (1 .- u[r, c]); sum(u[r, c] .* a) / sum(a))
+                          for r in axes(u, 1), c in ix]
+
+"Per-region take and rate on `cbase`; spending outside a partial base is taxed per `unrep`."
+function _consumer_tax(mode::Symbol, unrep, total, cbase, scalars, regions, gross::Bool,
+                       given::Bool)
+    R = length(regions)
+    rate(c, b) = gross ? c / max(b, 1e-9) : c / max(b + c, 1e-9)
+    take(t, b) = gross ? t * b : t * b / (1 - t)
+    if mode == :uniform
+        t = rate(total, sum(cbase))
+        ctax = take.(t, cbase)
+    else
+        obs = [get(scalars, "consumer_taxes_$r", NaN) for r in regions]
+        ok = .!isnan.(obs)
+        isapprox(sum(obs[ok]), total; rtol = 1e-6) ||
+            error("per-region consumer taxes sum to $(sum(obs[ok])) against the total $total")
+        # the reporting members' expenditure; a fixture without it reports in full
+        decl = [haskey(scalars, "consumer_taxes_base_$r") for r in regions]
+        base = [decl[r] ? scalars["consumer_taxes_base_$(regions[r])"] : cbase[r] for r in 1:R]
+        over = regions[ok .& (base .> cbase .* (1 + 1e-6))]
+        isempty(over) || error("the reported consumer-tax base of $(join(over, ", ")) exceeds \
+            the recorded consumption expenditure there")
+        # a declared zero base carries no rate of its own, so it takes the reported one
+        tb = ok .& (base .> 0)
+        t = rate(sum(obs[tb]), sum(base[tb]))
+        ctax = [tb[r] ? take(rate(obs[r], base[r]), cbase[r]) : take(t, cbase[r]) for r in 1:R]
+        miss = regions[.!tb]
+        isempty(miss) || @warn "consumer_tax = :regional: no consumer-tax base for \
+            $(join(miss, ", ")); imputing the reported rate $t, a total of $(sum(ctax))" maxlog = 1
+        part = [r for r in 1:R if tb[r] && base[r] < cbase[r] * (1 - 1e-6)]
+        given && isempty(part) && refuse("consumer_tax_unreported = $unrep taxes the spending \
+            outside a region's reported base, and every region here reports in full; drop it")
+        for r in part
+            unrep === :members || (ctax[r] = obs[r] + take(unrep === :none ? 0.0 : unrep,
+                                                           cbase[r] - base[r]))
+        end
+        isempty(part) || unrep !== :members || @warn "the consumer-tax take of \
+            $(join(regions[part], ", ")) is scaled up from a partial base by \
+            $(join(round.(cbase[part] ./ base[part]; sigdigits = 3), ", "))" maxlog = 1
+    end
+    tc = mode == :uniform ? fill(t, R) : rate.(ctax, cbase)
+    all(<(1), tc) || error("the consumer tax of $(join(regions[tc .>= 1], ", ")) is not \
+        below its recorded consumption")
+    return ctax, tc
+end
+
+"Copy `d` with the named fields replaced; the sector cache follows the result's regions."
+function _with(d::MacroData; kw...)
+    all(hasfield(MacroData, f) && f !== :sectors_r for f in keys(kw)) ||
+        error("no replaceable MacroData field among $(keys(kw))")
+    sr = _sectors_r(get(kw, :region_of, d.region_of), length(get(kw, :regions, d.regions)))
+    return MacroData((f === :sectors_r ? sr : get(kw, f, getfield(d, f))
+                      for f in fieldnames(MacroData))...)
+end
+
+"What a floored region saves under each income_floor form, the default first."
+const INCOME_FLOOR_SAVING = (
+    basic = "it dissaves its consumption tax there",
+    own = "it dissaves its consumption tax and every import there",
+    system = "it dissaves its consumption tax and its imports from outside the system there",
+    gross = "it saves nothing there")
+
+"Rule-income floor: the spending the form funds plus the rule's other outlay on tot."
+_rule_floor(form, cons, tot, own, gross, nu) = form === :basic ? tot / (1 - nu) :
+    (form === :own ? own : form === :system ? cons : gross) + nu / (1 - nu) * tot
+
+"The floor's arguments for region r, under the form `d` was loaded with."
+function _floor_args(d::MacroData, r)
+    c = sum(d.cons0[:, r])
+    return d.income_floor, c, c + d.m_c0[r], sum(d.cons0[sectors_in(d, r), r]), d.c0_r[r],
+           d.nu_r[r]
+end
+
+"Region r's rule-income floor."
+rule_floor(d::MacroData, r) = _rule_floor(_floor_args(d, r)...)
+
+"Rule income, wedge and savings rate from production income; a given rate derives income."
+function _household_calib(form, cons, tot, own, gross, nu, bhi_prod, sr)
+    if sr === nothing
+        bhi = max(bhi_prod, _rule_floor(form, cons, tot, own, gross, nu))
+        form === :own && !(cons < bhi) && refuse("income_floor = :own leaves the rule spending \
+            its whole income on base consumption, at $(cons / bhi) of it; choose another form")
+        # the own sellers' floor may lie below basic consumption, so the rate may be negative
+        return bhi, max(bhi - bhi_prod, 0.0),
+               clamp(1 - (cons + nu / (1 - nu) * cons) / bhi, form === :own ? -Inf : 0.0,
+                     1 - 1e-9)
+    end
+    # a given rate is saving out of gross spending plus the rule's other outlay on tot
+    bhi = (gross + nu / (1 - nu) * tot) / (1 - sr)
+    return bhi, bhi - bhi_prod, 1 - cons / ((1 - nu) * bhi)
+end
+
+"Household receipts net of the foreign part, the gross surplus and that part, or nothing."
+function _accounts_num(a::AbstractVector, own::AbstractVector, own_in::Real, region, mode,
+                       net::Bool, form, alt)
+    at(k) = a[findfirst(==(k), ACCOUNT_ITEMS)]
+    hh, dv, tot, cr = at(:hh_gross_os), at(:hh_dist_received), at(:tot_gross_os),
+                      at(:corp_dist_received)
+    bail() = (@warn "profit_income = :$mode: no usable sector accounts for $region; \
+        using net operating surplus"; nothing)
+    isfinite(hh + dv) || return bail()
+    mode === :accounts_level || (isfinite(tot) && tot > 0) || return bail()
+    net && !all(isfinite, own) && refuse("accounts_foreign = :net needs the equity income \
+        $region receives from every region under portfolio_income = :$form, absent from this \
+        dataset; set $alt")
+    inflow = sum(own) + own_in
+    net && dv > 0 && !iszero(inflow) && !isfinite(cr) && refuse("accounts_foreign = :net \
+        apportions the equity income $region receives by its corporate receipt, absent from \
+        this dataset; set accounts_foreign = :gross")
+    # the household sector's share of distributed income received, applied to the inflow
+    foreign = net && dv > 0 && !iszero(inflow) ? min(dv, inflow * dv / (dv + cr)) : 0.0
+    return (num = hh + dv - foreign, tot = tot, foreign = foreign)
+end
+
+"Value clamped to `[0, hi]`, warning where the truncation binds."
+function _trunc(v, hi, region, mode)
+    0 <= v <= hi || @warn "profit_income = :$mode: the accounts term of $region is $v, truncated"
+    return clamp(v, 0.0, hi)
+end
+
+"Carve a benchmark capital-income tax out of the accounts, every table flow unchanged."
+function _carve_capital(d::MacroData, tk::Vector{Float64}, W::Matrix{Float64})
+    all(iszero, tk) && return d
+    take = [tk[r] * sum(d.kd0[sectors_in(d, r)]) for r in eachindex(d.regions)]
+    sav = _saving0(d) .- W * take
+    return _with(d; wedge_r = d.wedge_r .+ W * (d.pish_r .* take),
+                 savinv0_r = max.(sav, 0.0), borrow0_r = max.(-sav, 0.0),
+                 govdef0 = d.govdef0 - sum(take))
+end
+
+"Signed benchmark saving per region, the running state the carves each move by one term."
+_saving0(d::MacroData) = d.savinv0_r .- d.borrow0_r
+
+"Tax recalibration on `load_data` output, never a carve; rule income held but under a gross floor."
+function retax(d::MacroData; ty_factor = 1.0, tc_factor = 1.0, tc_form::Symbol = :scale,
+               profit::Symbol = :level, tk_factor = 1.0, tax_floor::Symbol = :held)
+    tc_form in (:scale, :additive) || refuse("unknown tc_form $tc_form")
+    profit in (:level, :share) || refuse("unknown profit $profit")
+    check_option(tax_floor, :tax_floor)
+    R = length(d.regions)
+    accounts_r = copy(d.accounts_r)
+    accounts_r[:, findfirst(==(:corp_income_tax), ACCOUNT_ITEMS)] .*= _region_vec(tk_factor, R)
+    fy = _region_vec(ty_factor, R)[d.region_of]
+    fc = _region_vec(tc_factor, R)
+    if tax_floor === :scaled
+        any(<(0), d.tax_floor0) || refuse("tax_floor = :scaled scales the capital floor's \
+            transfer with the production tax, and this dataset carries none; drop it")
+        any(!=(1), fy[d.tax_floor0 .< 0]) || refuse("tax_floor = :scaled scales the capital \
+            floor's transfer with ty_factor, which is one in every region carrying it; drop it")
+        tax0 = d.tax0 .* fy
+        kd0 = d.kd0 .+ (d.tax0 .- tax0)
+        tax_floor0 = d.tax_floor0 .* fy
+    else
+        obs = d.tax0 .- d.tax_floor0
+        tax0 = ifelse.(fy .== 1, d.tax0, d.tax_floor0 .+ obs .* fy)
+        kd0 = d.kd0 .+ (obs .- obs .* fy)
+        tax_floor0 = d.tax_floor0
+    end
+    if any(<(0), kd0)
+        tol = VA_IDENTITY_TOLERANCE / d.scale
+        any(<(-tol), kd0) && refuse("ty_factor drives capital demand negative in \
+            $(count(<(-tol), kd0)) sector(s); the tax take exceeds capital income")
+        neg = min.(kd0, 0.0)   # the loader's capital floor, on residuals within its tolerance
+        tax0 = tax0 .+ neg; tax_floor0 = tax_floor0 .+ neg; kd0 = max.(kd0, 0.0)
+    end
+    ty0 = tax0 ./ d.x0
+    cbase = [sum(d.cons0[:, r]) + d.m_c0[r] for r in 1:R]
+    gbase = [sum(x for x in d.gov_r[:, r] if x > 0; init = 0.0) + d.m_g0[r] for r in 1:R]
+    ibase = [sum(x for x in d.inv_r[:, r] if x > 0; init = 0.0) + d.m_i0[r] for r in 1:R]
+    # the public wedges' takes on the deflated columns; the household take is the remainder
+    Tg = d.tg0 .* gbase ./ (1 .- d.tg0)
+    Ti = d.ti0 .* ibase ./ (1 .- d.ti0)
+    Th = d.ctax0 .- Tg .- Ti
+    if tc_form === :additive
+        tc0 = d.tc0 .+ (fc .- 1)
+        all(0 .<= tc0 .< 1) || refuse("tc_factor drives a consumption tax rate outside [0, 1)")
+        # the public wedges keep their benchmark ratio to the household rate
+        ratio = ifelse.(d.tc0 .> 0, tc0 ./ max.(d.tc0, 1e-12), 1.0)
+        tg0, ti0 = d.tg0 .* ratio, d.ti0 .* ratio
+        all(tg0 .< 1) && all(ti0 .< 1) ||
+            refuse("tc_factor drives a public purchase tax rate to one or above")
+    else
+        dead = [d.regions[r] for r in 1:R if d.ctax0[r] <= 1e-12 * cbase[r] && fc[r] != 1]
+        isempty(dead) || @warn "tc_factor scales a zero consumer-tax take in \
+            $(join(dead, ", ")), which stays at zero; tc_form = :additive moves the \
+            rate" maxlog = 1
+        tc0 = Th .* fc ./ max.(cbase .+ Th .* fc, 1e-9)
+        tg0 = Tg .* fc ./ max.(gbase .+ Tg .* fc, 1e-9)
+        ti0 = Ti .* fc ./ max.(ibase .+ Ti .* fc, 1e-9)
+    end
+    Tg1, Ti1 = tg0 .* gbase ./ (1 .- tg0), ti0 .* ibase ./ (1 .- ti0)
+    ctax0 = tc_form === :additive ? tc0 .* cbase ./ (1 .- tc0) .+ Tg1 .+ Ti1 : d.ctax0 .* fc
+    g0, i0 = d.g0 + sum(Tg1 .- Tg), d.i0 + sum(Ti1 .- Ti)   # the gross columns move with the wedges
+    c0_r = zeros(R); pish_r = zeros(R); savinv0_r = zeros(R); borrow0_r = zeros(R)
+    wedge_r = copy(d.wedge_r)
+    for r in 1:R
+        J = sectors_in(d, r)
+        kd = sum(kd0[J])
+        c0_r[r] = (sum(d.cons0[:, r]) + d.m_c0[r]) / (1 - tc0[r])
+        # rule profits recovered from the stored calibration: bhi - wedge - labour
+        prof = profit === :share ? d.pish_r[r] * kd : d.bhi_r[r] - d.wedge_r[r] - sum(d.l0[J])
+        profit === :share && (wedge_r[r] = d.bhi_r[r] - sum(d.l0[J]) - prof)
+        pish_r[r] = kd > 0 ? prof / kd : 0.0
+        sav = sum(d.l0[J]) + kd - c0_r[r]
+        savinv0_r[r] = max(sav, 0.0)
+        borrow0_r[r] = max(-sav, 0.0)
+    end
+    dr = _with(d; kd0, tax0, tax_floor0, ty0, ctax0, tc0, tg0, ti0, g0, i0, c0_r, pish_r,
+               wedge_r, savinv0_r, borrow0_r, accounts_r,
+               govdef0 = g0 - (sum(tax0) + sum(ctax0)))
+    d.income_floor === :gross || return dr
+    # the gross floor moves with the gross expenditure, so the inferred regions are re-floored
+    bhi_r = copy(d.bhi_r); sav_rate_r = copy(d.sav_rate_r)
+    for r in 1:R
+        d.sav_rate_given[r] && continue
+        bhi_r[r], _, sav_rate_r[r] =
+            _household_calib(_floor_args(dr, r)..., d.bhi_r[r] - d.wedge_r[r], nothing)
+        wedge_r[r] += bhi_r[r] - d.bhi_r[r]
+    end
+    return _with(dr; bhi_r, wedge_r, sav_rate_r)
+end
+
+"Reallocate capital income by an ownership matrix, every benchmark flow unchanged."
+function _carve_ownership(d::MacroData, W::Matrix{Float64}, anchor::Symbol)
+    W ≈ Matrix{Float64}(I, size(W)...) && return d
+    R = length(d.regions)
+    kd = [sum(d.kd0[sectors_in(d, r)]; init = 0.0) for r in 1:R]
+    recv = W * kd                       # what each household receives, not what it hosts
+    # the rule share of a rental is a property of the capital, so it travels with it
+    prof = W * (d.pish_r .* kd)
+    bhi_r = copy(d.bhi_r); wedge_r = copy(d.wedge_r); sav_rate_r = copy(d.sav_rate_r)
+    for r in 1:R
+        bhi_prod = sum(d.l0[sectors_in(d, r)]) + prof[r]
+        if anchor === :recalibrate && !d.sav_rate_given[r]
+            bhi_r[r], wedge_r[r], sav_rate_r[r] =
+                _household_calib(_floor_args(d, r)..., bhi_prod, nothing)
+        else
+            wedge_r[r] = d.bhi_r[r] - bhi_prod   # a given rate, or the payroll convention
+        end
+    end
+    sav = _saving0(d) .+ recv .- kd
+    return _with(d; bhi_r, wedge_r, sav_rate_r, savinv0_r = max.(sav, 0.0),
+                 borrow0_r = max.(-sav, 0.0))
+end
+
+"Carve a net household-to-government transfer out of savings, every flow unchanged."
+function _carve_fiscal(d::MacroData, ftx::Vector{Float64})
+    all(iszero, ftx) && return d
+    sav = _saving0(d) .- ftx
+    return _with(d; savinv0_r = max.(sav, 0.0), borrow0_r = max.(-sav, 0.0),
+                 govdef0 = d.govdef0 - sum(ftx))
+end
+
+"Carve a benchmark payroll wedge `tp` out of the accounts, every benchmark flow unchanged."
+function _carve_payroll(d::MacroData, tp::Vector{Float64})
+    all(iszero, tp) && return d
+    take = [tp[r] * sum(d.l0[sectors_in(d, r)]) for r in eachindex(d.regions)]
+    sav = _saving0(d) .- take
+    return _with(d; wedge_r = d.wedge_r .+ take, savinv0_r = max.(sav, 0.0),
+                 borrow0_r = max.(-sav, 0.0), govdef0 = d.govdef0 - sum(take))
+end
+
+const KLEMS_SYMBOLS = (:SIGMA_KL => "klems_sigma_kl", :SIGMA_KLE => "klems_sigma_kle",
+                       :SIGMA_KLEM => "klems_sigma_klem", :SIGMA_E => "klems_sigma_e",
+                       :SIGMA_M => "klems_sigma_m", :SIGMA_L => "klems_sigma_l",
+                       :SIGMA_HM => "klems_sigma_hm", :SIGMA_GEN => "klems_sigma_gen",
+                       :ESUB_CES => "ces_elasticity_central")
+
+function _fixture_cols(d::MacroData, datadir::AbstractString, cols)
+    sd, _ = read_fixture(datadir)
+    miss = filter(c -> !(c in names(sd)), cols)
+    isempty(miss) || refuse("$datadir lacks the KLEMS columns $(join(miss, ", ")); regenerate \
+        the fixtures with export_data.py and the exio3regrow calibration.pkl present")
+    row = Dict(String(s) => i for (i, s) in enumerate(sd.sector))
+    ix = [row[s] for s in d.sectors]
+    return c -> Float64.(sd[!, c][ix])
+end
+
+"Sourced elasticities as keywords for the nested wide tree without the skill and generation nests."
+function klems_elasticities(d::MacroData, datadir::AbstractString)
+    col = _fixture_cols(d, datadir, [c for (_, c) in KLEMS_SYMBOLS])
+    return (sigma_e = col("klems_sigma_e"), sigma_m = col("klems_sigma_m"),
+            sigma_kle = col("klems_sigma_kle"), sigma_klem = col("klems_sigma_klem"),
+            sigma_kl = col("klems_sigma_kl"), sigma_l = col("klems_sigma_l"),
+            sigma_hm = col("klems_sigma_hm"), sigma_gen = col("klems_sigma_gen"),
+            esub_ces = col("ces_elasticity_central"),
+            klems_nesting = :nested, klems_materials = :all)
+end
+
+"Per-sector (low, central, high) bands of the sourced production elasticities, by symbol."
+function klems_bands(d::MacroData, datadir::AbstractString)
+    col = _fixture_cols(d, datadir, ["$c$s" for (_, c) in KLEMS_SYMBOLS for s in ("_lo", "", "_hi")])
+    return Dict{Symbol,NTuple{3,Vector{Float64}}}(
+        sym => (col("$(c)_lo"), col(c), col("$(c)_hi")) for (sym, c) in KLEMS_SYMBOLS)
+end
