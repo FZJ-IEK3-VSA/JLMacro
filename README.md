@@ -11,7 +11,7 @@
 
 # JLMacro
 
-**Multi-Region Dynamic General-Equilibrium Macroeconomic in Julia**
+**Multi-Region Dynamic General-Equilibrium Macroeconomics in Julia**
 
 A multi-region, dynamic macroeconomic CGE model built on [MPSGE.jl](https://github.com/anthofflab/MPSGE.jl) and solved with [PATHSolver](https://github.com/chkwon/PATHSolver.jl). It calibrates to a base-year input–output dataset and covers production (KLEMS nesting), Armington trade, labour and unemployment, households, fiscal and debt dynamics, and a carbon module.
 
