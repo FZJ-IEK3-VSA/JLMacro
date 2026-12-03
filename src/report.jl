@@ -63,11 +63,10 @@ function _urfacs(mm, r)
             for k in eachindex(mm.d.skills)]
 end
 
-"Reported unemployment rate: UR, or the wage-bill-weighted URS under :by_skill."
-function unemployment_rate(mm, r; passive = :zero)
+"Reported unemployment rate: UR, or :by_skill URS on `field`'s weights (ur_aggregate by default)."
+function unemployment_rate(mm, r; passive = :zero, field = :ur_aggregate)
     ri = findfirst(==(r), mm.d.regions)
-    wgt(v) = (wk = [sum(mm.d.l0_skill[sectors_in(mm.d, ri), k]) for k in eachindex(mm.d.skills)];
-              sum(wk) > 0 ? sum(wk .* v) / sum(wk) : sum(v) / length(v))
+    wgt(v) = _ur_mean(ur_weights(mm.d, mm.opts, mm.u0, ri; field), v)
     _behavioural(mm, r) || return passive === :nan ? NaN :
         passive === :benchmark ? wgt(mm.u0[ri, :]) : 0.0
     mm.opts.labour_slack == :by_skill || return value(mm.m[:UR][r])
@@ -109,9 +108,6 @@ function _labour_tiers(mm, r, base)
     end
     return [sum(base[J, k]) * sc[k] for k in eachindex(d.skills)]
 end
-_labour_units(mm, r, base) = sum(_labour_tiers(mm, r, base))
-employment_heads(mm, r) = _labour_units(mm, r, mm.d.emp0_skill)
-employment_hours(mm, r) = _labour_units(mm, r, mm.d.hours0_skill)
 
 "Unemployment rate per tier, the tier split of `unemployment_rate`."
 function _urates(mm, r; passive = :zero)
@@ -121,6 +117,22 @@ function _urates(mm, r; passive = :zero)
         passive === :benchmark ? collect(mm.u0[ri, :]) : zeros(K)
     mm.opts.labour_slack == :by_skill || return fill(value(mm.m[:UR][r]), K)
     return [value(mm.m[:URS][r, k]) for k in mm.d.skills]
+end
+
+"Per behavioural row with a floor: unemployment, the floor, and whether it binds."
+function ur_floor_binds(mm, res; atol = FLOOR_BIND_ATOL)
+    d, by_skill = mm.d, mm.opts.labour_slack == :by_skill
+    F = ur_floor_matrix(d, mm.opts)
+    df = by_skill ? res.skill : res.regional
+    ri = indexin(df.region, d.regions)
+    f = by_skill ? [F[r, k] for (r, k) in zip(ri, indexin(df.skill, d.skills))] :
+        regional_ur_floor(F)[ri]
+    keep = [_behavioural(mm, r) for r in df.region] .& .!isnan.(f)
+    out = select(df[keep, :], by_skill ? [:period, :region, :skill, :unemployment] :
+                              [:period, :region, :unemployment])
+    out.floor = f[keep]
+    out.binds = out.unemployment .<= _ur_bound.(out.floor) .+ atol
+    return out
 end
 
 "Output-weighted price of the region's own production, the national-accounts deflator."
@@ -239,13 +251,14 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
     int_arm = opts.armington == :region && :intermediate in scope
     con_arm = consumption_composites(opts)
     if !isempty(arm_r)
+        htp = opts.les ? _ht_pairs(mm) : nothing
         for id in eachindex(arm_r)
             rb = arm_r[id]
             a = M[:AC][id]; lv = value(a)
             # consumption's share of the composite: CA's demand, or the HT demands under les
             cdem = !con_arm ? 0.0 : opts.les ?
                 sum(cd(M[:HT][k], M[:PCARM][id]) * value(M[:HT][k])
-                    for ((ii, rr), k) in mm.ht
+                    for ((ii, rr), k) in htp
                     if rr == rb && !isempty(MPSGE.netputs(M[:HT][k], M[:PCARM][id]));
                     init = 0.0) :
                 cd(M[:CA][Rg[rb]], M[:PCARM][id]) * value(M[:CA][Rg[rb]])
@@ -270,7 +283,7 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
     end
 
     if opts.les
-        for ((i, rb), k) in mm.ht
+        for ((i, rb), k) in _ht_pairs(mm)
             a = M[:HT][k]; lv = value(a)
             keep_external && (mr[rb] += cd(a, M[:PFX]) * lv)
             con_arm && continue          # composite purchases are counted in the AC block
@@ -455,7 +468,7 @@ function household_legs(mm::MacroModel)
     # an origin composite carries one content, so its legs are keyed on the base good
     good(i, r) = !comp ? _pdv(mm, i, r) : M[:PCARM][findfirst(id -> mm.arm_r[id] == r &&
         !isempty(MPSGE.netputs(M[:AC][id], _pdv(mm, i, r))), eachindex(mm.arm_r))]
-    acts = opts.les ? [(M[:HT][k], r, [i]) for ((i, r), k) in mm.ht] :
+    acts = opts.les ? [(M[:HT][k], r, [i]) for ((i, r), k) in _ht_pairs(mm)] :
            [(M[:CA][d.regions[r]], r, findall(>(0), view(d.cons0, :, r))) for r in 1:R]
     legs = [Tuple{Float64,Any}[] for _ in 1:R]
     for (a, r, I) in acts
@@ -491,7 +504,7 @@ function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
     end
     y = zeros(n, R)
     if opts.les
-        for ((i, r), k) in mm.ht
+        for ((i, r), k) in _ht_pairs(mm)
             buys!(view(y, :, r), M[:HT][k], value(M[:HT][k]), r)
         end
     else

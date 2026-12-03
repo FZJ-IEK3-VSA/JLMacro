@@ -441,13 +441,62 @@ function income_tax_rates(d::MacroData, opts::ModelOptions)
     return v
 end
 
-"Benchmark unemployment rate entering the benefit outlay, wage-bill-weighted per region."
-function benefit_ur0(d::MacroData, opts::ModelOptions)
+"Weights that average the tier unemployment rates of each region, as the option `field` sets."
+function ur_weights(d::MacroData, opts::ModelOptions, u0::AbstractMatrix;
+                    field::Symbol = :ur_aggregate)
+    agg = getfield(opts, field)
+    check_option(agg, field)
+    agg === :auto && (field = :ur_aggregate; agg = opts.ur_aggregate)
+    R, K = length(d.regions), length(d.skills)
+    wb = [sum(d.l0_skill[sectors_in(d, r), k]) for r in 1:R, k in 1:K]
+    agg === :wage_bill && return wb
+    w = labour_force0(d, u0)
+    miss = [r for r in 1:R if iszero(sum(w[r, :]))]
+    isempty(miss) || @warn "$field = :heads: no heads for $(join(d.regions[miss], ", ")); \
+        weighting by the wage bill there" maxlog = 1
+    bare = ["$(d.regions[r]) $(d.skills[k])" for r in 1:R, k in 1:K
+            if r ∉ miss && wb[r, k] > 0 && iszero(w[r, k])]
+    isempty(bare) || @warn "$field = :heads: $(join(bare, ", ")) carries a wage bill but \
+        no heads, so its rate takes no weight" maxlog = 1
+    w[miss, :] .= wb[miss, :]
+    return w
+end
+
+"`ur_weights` for region `r` alone, without warnings."
+function ur_weights(d::MacroData, opts::ModelOptions, u0::AbstractMatrix, r::Integer;
+                    field::Symbol = :ur_aggregate)
+    agg = getfield(opts, field)
+    check_option(agg, field)
+    agg === :auto && (field = :ur_aggregate; agg = opts.ur_aggregate)
+    J, K = sectors_in(d, r), eachindex(d.skills)
+    wb = [sum(d.l0_skill[J, k]) for k in K]
+    agg === :wage_bill && return wb
+    w = [sum(d.emp0_skill[J, k]) / (1 - u0[r, k]) for k in K]
+    return iszero(sum(w)) ? wb : w
+end
+
+"The option that weights the benefit's tier rates: benefit_aggregate, or ur_aggregate under :auto."
+_benefit_field(opts::ModelOptions) =
+    opts.benefit_aggregate === :auto ? :ur_aggregate : :benefit_aggregate
+
+"Tier rates `u` averaged by the weights `w`, or their plain mean where the weights sum to zero."
+_ur_mean(w, u) = sum(w) > 0 ? sum(w .* u) / sum(w) : sum(u) / length(u)
+
+"Benchmark labour force per (region, tier): employed heads divided by 1 - u0."
+labour_force0(d::MacroData, u0::AbstractMatrix) =
+    [sum(d.emp0_skill[sectors_in(d, r), k]) / (1 - u0[r, k])
+     for r in eachindex(d.regions), k in eachindex(d.skills)]
+
+"Benchmark unemployment rate per region, tiers averaged by the weights the option `field` sets."
+function aggregate_ur0(d::MacroData, opts::ModelOptions; field::Symbol = :ur_aggregate)
     m = ur0_matrix(d, opts)
     opts.labour_slack == :by_skill || return m[:, 1]
-    return [(J = sectors_in(d, r); wk = [sum(d.l0_skill[J, k]) for k in eachindex(d.skills)];
-             sum(wk .* m[r, :]) / max(sum(wk), 1e-9)) for r in eachindex(d.regions)]
+    w = ur_weights(d, opts, m; field)
+    return [_ur_mean(w[r, :], m[r, :]) for r in eachindex(d.regions)]
 end
+
+"Benchmark unemployment rate per region for the benefit outlay."
+benefit_ur0(d::MacroData, opts::ModelOptions) = aggregate_ur0(d, opts; field = _benefit_field(opts))
 
 "Benefit outlay: a share of the benchmark wage bill, or a replacement rate on the unemployed."
 benefit_outlay(rule, bs, payf, wbill0, wbill, ur) =
@@ -534,6 +583,49 @@ function ur0_matrix(d::MacroData, opts::ModelOptions)
         refuse("ur0 must lie in ($UR_FLOOR, 1), above the lower bound on UR")
     return m
 end
+
+"Unemployment floor per (region, skill), NaN where there is none."
+function ur_floor_matrix(d::MacroData, opts::ModelOptions)
+    R, K = length(d.regions), length(d.skills)
+    f = opts.ur_floor
+    f === :none && return fill(NaN, R, K)
+    if f === :data
+        all(isnan, d.ur_floor_rk) &&
+            refuse("ur_floor = :data needs tier floors, absent from this dataset")
+        miss = d.skills[[all(isnan, c) for c in eachcol(d.ur_floor_rk)]]
+        isempty(miss) || @warn "ur_floor = :data: no floor for $(join(miss, ", ")); only \
+            UR_FLOOR bounds them" maxlog = 1
+        f = d.ur_floor_rk
+    end
+    f isa Symbol && refuse("unknown ur_floor $f")
+    m = _lab_matrix(f, :skill, R, K)
+    all(x -> isnan(x) || 0 <= x < 1, m) || refuse("ur_floor must lie in [0, 1), NaN for none")
+    return m
+end
+
+"Floor on UR per region: the highest of its tier floors."
+regional_ur_floor(F) = [all(isnan, f) ? NaN : maximum(filter(!isnan, f)) for f in eachrow(F)]
+
+"Lower bound on UR or URS for floor `f`, at least UR_FLOOR."
+_ur_bound(f) = isnan(f) ? UR_FLOOR : max(UR_FLOOR, f)
+
+"Behavioural cells floored above UR_FLOOR as (region, tier, floor); tier `nothing` if regional."
+function floored_cells(d::MacroData, opts::ModelOptions)
+    F = ur_floor_matrix(d, opts)
+    by_skill = opts.labour_slack == :by_skill
+    G = by_skill ? F : regional_ur_floor(F)
+    beh(r) = opts.behavioural_regions === nothing || r in opts.behavioural_regions
+    acts(f) = !isnan(f) && f > UR_FLOOR
+    by_skill || return [(r, nothing, G[ri]) for (ri, r) in enumerate(d.regions)
+                        if beh(r) && acts(G[ri])]
+    return [(r, k, G[ri, ki]) for (ri, r) in enumerate(d.regions) if beh(r)
+            for (ki, k) in enumerate(d.skills) if acts(G[ri, ki])]
+end
+
+"Refuse `floor_lag = :lifted` where no behavioural cell carries a floor above UR_FLOOR."
+_check_floor_lag(d, opts, lc) = lc.floor_lag === :lifted && isempty(floored_cells(d, opts)) &&
+    refuse("floor_lag = :lifted re-solves a period with its unemployment floors lifted, and \
+        no behavioural region here carries a floor above the solver guard UR_FLOOR; drop it")
 
 "Per-region government, investment and inventory budgets, import content and deficits."
 function public_budgets(d::MacroData, opts::ModelOptions)

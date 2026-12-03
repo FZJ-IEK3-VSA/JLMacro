@@ -6,6 +6,7 @@ const _MC_SRC = @__DIR__
 
 Base.@kwdef struct MCSpec
     labour::Union{Nothing,Function} = nothing  # rng -> LabourClosure; a drawn ur0 builds afresh
+    # drawn but not set where the scenario builds no such nest, as are the multipliers below
     elasticities::Dict{Symbol,Function} = Dict{Symbol,Function}()   # sym => rng -> level, one value or one per sector
     elasticity_multipliers::Dict{Symbol,Function} = Dict{Symbol,Function}()  # sym => rng -> factor scaling the per-sector base
     # rng -> DynOptions, replacing the scenario's own; keep n_periods
@@ -90,7 +91,7 @@ struct MCResult
     spec::MCSpec
     n_ok::Int                     # reached the full horizon
     n_truncated::Int              # converged a prefix then stalled (the prefix is kept)
-    n_failed::Int                 # threw / did not replicate the benchmark
+    n_failed::Int                 # threw / a period refused / did not replicate the benchmark
 end
 
 "One draw's padded panels and the periods reached."
@@ -135,11 +136,12 @@ function _mc_draw!(mm, dyn::DynOptions, spec::MCSpec, rngseed, d = nothing,
     end
 
     if lab !== nothing
-        # a drawn ur0 builds afresh; deflator, labour_axis, wedge and a default ur0 inherit
+        # a drawn ur0 builds afresh; deflator, labour_axis, wedge, floor_lag, default ur0 inherit
         lab.ur0 == UR0_DEFAULT && (lab.ur0 = mm.opts.labour.ur0)
         lab.deflator == :cpi && (lab.deflator = mm.opts.labour.deflator)
         lab.labour_axis === :auto && (lab.labour_axis = mm.opts.labour.labour_axis)
         lab.wedge === :none && (lab.wedge = mm.opts.labour.wedge)
+        lab.floor_lag === :realised && (lab.floor_lag = mm.opts.labour.floor_lag)
         # a draw outside the closure's ranges is refused alone
         try
             check_labour(lab)
@@ -178,8 +180,16 @@ function _mc_draw!(mm, dyn::DynOptions, spec::MCSpec, rngseed, d = nothing,
         mm = deepcopy(b)
     end
     lab === nothing || set_labour!(mm, lab)
-    for (s, v) in els; set_elasticity!(mm, s, v); end
-    for (s, v) in mul; scale_elasticity!(mm, s, v); end
+    # every draw is checked, and set only where the build has its nest
+    skip = _inert_symbols(mm.opts, [first.(els); first.(mul)])
+    for (s, v) in els
+        s in skip && !(v isa Real) && expand_param(v, length(mm.d.sectors))
+    end
+    for (s, v) in mul
+        v isa Real || refuse("$s multiplier needs a number, got $(typeof(v))")
+    end
+    for (s, v) in els; s in skip || set_elasticity!(mm, s, v); end
+    for (s, v) in mul; s in skip || scale_elasticity!(mm, s, v); end
     u === nothing || _arm_band!(mm, u, spec.armington_legs)
     if spec.measure === :draw
         # measured on the drawn model before its run, so a refusal is told from a failed solve
@@ -194,7 +204,7 @@ function _mc_draw!(mm, dyn::DynOptions, spec::MCSpec, rngseed, d = nothing,
 
     # a guard the draw violates discards it, a refusal refuses it; any other error is the code's
     res = try
-        run_dynamics(mm, dd; measured)
+        _run_dynamics(mm, dd, measured, false)
     catch e
         e isa Refusal && return sprint(showerror, e)
         e isa ErrorException || rethrow()
@@ -396,6 +406,9 @@ function _same_opts(a::ModelOptions, b::ModelOptions)
         elseif f === :external
             ea, eb = a.external, b.external
             all(getfield(ea, g) == getfield(eb, g) for g in fieldnames(ExternalClosure)) || return false
+        elseif f === :ur_floor
+            # isequal: a NaN floor equals itself
+            isequal(a.ur_floor, b.ur_floor) || return false
         else
             getfield(a, f) == getfield(b, f) || return false
         end
@@ -450,6 +463,7 @@ function run_scenarios(d::MacroData, scenarios::Vector{MCScenario};
                        license = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE))
     isempty(scenarios) && return Dict{String,MCResult}()
     allunique(sc.name for sc in scenarios) || refuse("scenario names must be unique")
+    unset = Pair{String,Vector{Symbol}}[]
     for sc in scenarios
         sc.spec.tc_form in (:scale, :additive) || refuse("unknown tc_form $(sc.spec.tc_form)")
         sc.spec.profit in (:level, :share) || refuse("unknown profit $(sc.spec.profit)")
@@ -481,7 +495,10 @@ function run_scenarios(d::MacroData, scenarios::Vector{MCScenario};
         ro.armington_values === :product && !isempty(lev) && refuse("a level draw of \
             $(join(lev, " and ")) replaces the per-product values of armington_values = \
             :product with one; draw a multiplier")
-        kl = intersect((:SIGMA_KLE, :SIGMA_KLEM, :SIGMA_HM), keys(sc.spec.elasticities))
+        inert = sort!(_inert_symbols(ro, union(keys(sc.spec.elasticities),
+                                              keys(sc.spec.elasticity_multipliers))); by = String)
+        kl = setdiff(intersect((:SIGMA_KLE, :SIGMA_KLEM, :SIGMA_HM), keys(sc.spec.elasticities)),
+                     inert)
         ro.klems_values === :sector && !isempty(kl) && refuse("a level draw of \
             $(join(kl, ", ")) replaces the per-sector values of klems_values = :sector; draw \
             a multiplier")
@@ -491,6 +508,11 @@ function run_scenarios(d::MacroData, scenarios::Vector{MCScenario};
             _steer_measured(ro, sc.dyn) || _nfa_measured(ro, sc.dyn) || refuse("measure sets \
             where the steer return and the foreign rate are measured, and this scenario \
             measures neither; drop it")
+        isempty(inert) || push!(unset, sc.name => inert)
+    end
+    for (name, inert) in unset
+        @warn "scenario \"$name\" draws $(join(inert, ", ")), whose nests its options do not \
+            build; the draws are taken and not set" _id = (:mc_inert, name, Tuple(inert)) maxlog = 1
     end
     scendict = Dict(i => sc for (i, sc) in enumerate(scenarios))
     gids, reps = _group_scenarios(d, scenarios)

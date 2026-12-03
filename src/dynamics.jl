@@ -187,9 +187,10 @@ function _check_netbase(opt, Rg, gross, dstk, netted)
     end
 end
 
-"Set up a run of `dyn` on mm."
+"Set up a `role` run of `dyn` on mm; runs sharing `report` warn once; `truncate` as _run_dynamics."
 function _start_run(mm::MacroModel, dyn::DynOptions; measured = nothing, capital_path = nothing,
-                    debt_path = nothing, assets = true)
+                    debt_path = nothing, assets = true, role = :main, report = Ref(false),
+                    truncate = true)
     # a run holding no path steers against a twin held on its record
     track = capital_path === nothing && debt_path === nothing && _steer_measured(mm.opts, dyn)
     track && measured !== nothing && measured.steer === nothing && refuse("the run steers its \
@@ -198,7 +199,8 @@ function _start_run(mm::MacroModel, dyn::DynOptions; measured = nothing, capital
     tmm = track ? deepcopy(mm) : nothing
     track && (capital_path = Any[]; debt_path = Vector{Float64}[])
     dc = _Carrier((; mm, dyn, cfg = resolved(mm.d, mm.opts), d = mm.d, M = mm.m, capital_path,
-                    debt_path, assets = Ref(assets), etsp = Ref(0.0), etsslope = Ref(NaN)))
+                    debt_path, assets = Ref(assets), etsp = Ref(0.0), etsslope = Ref(NaN), role,
+                    report, truncate))
     _extend!(dc, _dyn_options(dc))
     _extend!(dc, _dyn_regions(dc))
     _extend!(dc, _dyn_labour(dc))
@@ -268,6 +270,7 @@ function _twin_failed!(dc, pp, stw)
         ps.twin_status = string(stw)
         dc.pushstat!(t, stw, ps)
     end
+    _drift_stop(dc)
     @warn "period $t: the steer's unsteered twin, against which its gap is read, does not \
         solve ($stw); trajectory truncated at period $(max(t - 1, 1))"
     return false
@@ -287,20 +290,44 @@ function _period_solve!(dc, pp)
     return _current_budgets!(dc, pp, st)
 end
 
+"Period t's refusal message, or nothing."
+function _refusal(dc, t)
+    try
+        _check_period_hinted(dc, t)
+    catch e
+        e isa ErrorException && startswith(e.msg, "period $t: ") || rethrow()
+        return e.msg
+    end
+    return nothing
+end
+
 "Record the solved period and carry its state on; false where it failed."
 function _period_record!(dc, pp, st)
     (; M, d, S, dyn, stamp!, snap!, pushstat!) = dc
     (; t, ps) = pp
+    lags = st in (LOCALLY_SOLVED, OPTIMAL) ? _lifted_lags(dc, pp) : nothing
     _settle_transfer!(dc, pp)
     _settle_duty!(dc)
     if st ∉ (LOCALLY_SOLVED, OPTIMAL)
         pushstat!(t, st, ps)          # the failed period is a row, so it is legible
         t == 1 && error("benchmark does not replicate: $st")
+        _drift_stop(dc)
         @warn "period $t: $st; trajectory truncated at period $(t - 1)"
         return false
     end
     pushstat!(t, st, ps)
-    _check_period(dc, t)
+    if t == 1 || dc.role !== :main || !dc.truncate
+        _check_period_hinted(dc, t)
+    else
+        msg = _refusal(dc, t)
+        if msg !== nothing
+            # the period stands refused on its row, and the run keeps the periods before it
+            dc.stat[end, :status] = REFUSED_STATUS
+            _drift_stop(dc)
+            @warn "$msg; trajectory truncated at period $(t - 1)"
+            return false
+        end
+    end
     if t == 1
         repl = sum(value(M[:Y][S[i]]) * d.x0[i] for i in eachindex(S)) / sum(d.x0)
         isapprox(repl, 1.0; atol = 1e-3) ||
@@ -316,12 +343,14 @@ function _period_record!(dc, pp, st)
     _extend!(pp, _period_stocks!(dc, pp))
     _extend!(pp, _sector_rows!(dc, pp))
     _extend!(pp, _regional_rows!(dc, pp))
+    t == dyn.n_periods - 1 && _drift_report(dc)
     _evolve_ownership!(dc, pp)
     _hold_capital!(dc, pp)
     _hold_debt!(dc, pp)
     _roll_savings!(dc, pp)
     _migrate!(dc, pp)
     _push_agg!(dc, pp)
+    _lift_lags!(dc, lags)
     return true
 end
 
@@ -340,10 +369,21 @@ function _frames(dc)
 end
 
 "Solve `dyn.n_periods` equilibria, with `measured` from `_measurements` where given."
-function run_dynamics(mm::MacroModel, dyn::DynOptions; measured = nothing)
-    dc = _start_run(mm, dyn; measured)
+run_dynamics(mm::MacroModel, dyn::DynOptions; measured = nothing) =
+    _run_dynamics(mm, dyn, measured, true)
+
+"The run of `run_dynamics`; a refused period ends it where `truncate`, else throws."
+function _run_dynamics(mm, dyn, measured, truncate)
+    dc = _start_run(mm, dyn; measured, truncate)
     for t in 1:dyn.n_periods
-        _period!(dc, t) || break
+        ok = try
+            _period!(dc, t)
+        catch
+            # a run that stops on an error still reports the drift it read, and its twin's
+            _drift_stop(dc)
+            rethrow()
+        end
+        ok || break
     end
     return _frames(dc)
 end

@@ -30,6 +30,9 @@ struct MacroModel
     hh::Any                      # closure expressions and calibration; nothing unless built
 end
 
+"`mm.ht` as `(good, region) => activity` pairs in activity order."
+_ht_pairs(mm) = sort!(collect(mm.ht); by = last)
+
 "Set the indexed elasticity parameters from `opts`, over each one's index set."
 function apply_elasticities!(M, opts::ModelOptions, d::MacroData)
     for (sym, fld, key) in ELASTICITY_FIELDS
@@ -73,6 +76,55 @@ ne_esub(opts, ESUB_CES, ESUB_LINEAR, s) =
     (opts.production == :ces ||
      (opts.production == :leontief_adapted && opts.esub_ne == :ces)) ?
         ESUB_CES[s] : ESUB_LINEAR[s]
+
+"Reason `opts` does not build the nest elasticity `fld` sets, or nothing if it does."
+function _inert_nest(opts::ModelOptions, fld::Symbol)
+    p = opts.production
+    ne = p === :leontief_adapted ? opts.esub_ne : p
+    by = "production = :$p" * (p === :leontief_adapted ? " with esub_ne = :$ne" : "")
+    fld in (:sigma_e, :sigma_m, :sigma_kle) && p !== :klems &&
+        return "sets a KLEMS nest, which production = :$p does not build"
+    fld === :sigma_klem && !(p === :klems && opts.klems_nesting === :nested) &&
+        return "sets the KLEM nest, which only klems_nesting = :nested builds"
+    fld === :sigma_gen && opts.generation_nest !== :technology &&
+        return "sets the generator nest, which only generation_nest = :technology builds"
+    fld === :sigma_hm && opts.skill_nesting !== :nested &&
+        return "sets the nest of the later tiers, which only skill_nesting = :nested builds"
+    fld === :sigma_l && !opts.skills && return "sets the tier nest, which only skills = true builds"
+    fld === :esub_ces && ne !== :ces &&
+        return "sets the CES intermediate nest, which $by does not build"
+    fld === :esub_linear && ne !== :linear &&
+        return "sets the linear intermediate nest, which $by does not build"
+    return nothing
+end
+
+"Elasticity symbols among `syms` whose nest `opts` does not build."
+_inert_symbols(opts::ModelOptions, syms) =
+    [s for s in syms
+     if (e = _elast_entry(s); e !== nothing && _inert_nest(opts, e[2]) !== nothing)]
+
+"Warn of each elasticity changed from its default whose nest `opts` does not build."
+function _warn_inert_nests(opts::ModelOptions)
+    base = ModelOptions()
+    for (_, fld, _) in ELASTICITY_FIELDS
+        why = _inert_nest(opts, fld)
+        why === nothing && continue
+        # klems_values = :sector fills these from the data
+        opts.klems_values === :sector && fld in (:sigma_klem, :sigma_hm) && continue
+        any(!=(getfield(base, fld)), getfield(opts, fld)) || continue
+        @warn "$fld $why; the value is inert" _id = Symbol(:inert_, fld) maxlog = 1
+    end
+    return
+end
+
+"Warn if `mm` does not build the nest elasticity `sym` sets."
+function _warn_inert_elasticity(mm, sym)
+    e = _elast_entry(sym)
+    why = e === nothing ? nothing : _inert_nest(mm.opts, e[2])
+    why === nothing ||
+        @warn "$sym $why; the value is inert" _id = Symbol(:inert_, sym) maxlog = 1
+    return
+end
 
 "Class nest of origins `gi`: the first origin's, or by `weight` the value majority's."
 function _arm_parent(gi, parent, weight)
@@ -125,7 +177,7 @@ blocknest(rn) = Symbol("blk_", rn)
 function add_nested!(M, act, nests, nps)
     gens = Any[MPSGE.GeneratedNest(MPSGE.ScalarNest(string(nm), string(nm), sp[2]),
                                    sp[1] === missing ? missing : string(sp[1]))
-               for (nm, sp) in nests]
+               for (nm, sp) in sort!(collect(nests); by = first)]
     MPSGE.add_production!(M, MPSGE.ScalarProduction(msg -> error(msg), act,
         MPSGE.create_nodes(M, gens, act), nps, Any[]))
 end
@@ -323,10 +375,15 @@ _resval(v) = value(v; result = 1)
 "`value(x)`, a nonlinear expression evaluated by `_nl_eval`."
 _value(x) = x isa JuMP.GenericNonlinearExpr ? _nl_eval(_resval, x) : value(x)
 
-"`MPSGE.update_internal_start_values!`: each nest's cost start from its children's, in order."
+"`MPSGE.update_internal_start_values!`: start each nest's total and cost from its children's."
 _cost_starts!(::MPSGE.Netput) = nothing
 function _cost_starts!(N::MPSGE.Node)
     foreach(_cost_starts!, N.children)
+    if hasproperty(N, :quantity_virtual) && N.quantity_virtual !== nothing
+        q = MPSGE.base_quantity(N)
+        qv = q isa JuMP.GenericNonlinearExpr ? _nl_eval(start_value, q) : value(start_value, q)
+        set_start_value(N.quantity_virtual, qv)
+    end
     e = MPSGE.unit_cost_function(N; depth = 1)
     v = e isa JuMP.GenericNonlinearExpr ? _nl_eval(start_value, e) : value(start_value, e)
     set_start_value(N.cost_function_virtual, v)
@@ -350,6 +407,7 @@ function build_model(d::MacroData, opts::ModelOptions = ModelOptions())
     _extend!(bld, _spec_wage(d, bld))
     _extend!(bld, _spec_income(d, bld))
     _extend!(bld, _spec_sets(bld))
+    _extend!(bld, _spec_floor(bld))
     _check_fiscal_base(bld)
     _extend!(bld, _spec_production(bld))
     _check_origin_substitution(d, opts)
@@ -417,7 +475,8 @@ function reset_model!(mm::MacroModel)
     fx = MPSGE.get_variable(mm.m[:PFX])
     fix(mm.m[:PFX], 1; update_internal_start_values = !(start_value(fx) ≈ 1))
     b, l = mm.base_labour, mm.opts.labour
-    l.alpha, l.beta, l.gamma, l.sigma = b.alpha, b.beta, b.gamma, b.sigma
+    l.alpha, l.beta, l.gamma, l.sigma, l.floor_lag =
+        b.alpha, b.beta, b.gamma, b.sigma, b.floor_lag
     if mm.hh !== nothing
         for (v, x) in mm.hh.starts
             set_start_value(MPSGE.get_variable(v), x)
@@ -435,6 +494,7 @@ function set_elasticity!(mm::MacroModel, sym::Symbol, val::AbstractVector)
     off = [s for (j, s) in enumerate(mm.d.sectors) if !iszero(v[j]) && j ∉ js]
     isempty(off) || refuse("$sym is set on $(join(first(off, 3), ", ")), which pair no import \
         leg; give them a positive esub_imp at build")
+    _warn_inert_elasticity(mm, sym)
     for j in js
         set_value!(mm.m[sym][mm.d.sectors[j]], v[j])
     end
@@ -448,6 +508,7 @@ function set_elasticity!(mm::MacroModel, sym::Symbol, val::Real)
     sym === :ESUB_ARM_DM && mm.opts.armington_nesting === :flat &&
         @warn "ESUB_ARM_DM sets the domestic-import level of a two-level origin nest, and \
             armington_nesting = :flat builds a single level at ESUB_ARM" maxlog = 1
+    _warn_inert_elasticity(mm, sym)
     e = _elast_entry(sym)
     if e === nothing
         set_value!(mm.m[sym], val)
@@ -473,6 +534,7 @@ function scale_elasticity!(mm::MacroModel, sym::Symbol, f::Real)
     sym === :ESUB_ARM_DM && mm.opts.armington_nesting === :flat &&
         @warn "ESUB_ARM_DM sets the domestic-import level of a two-level origin nest, and \
             armington_nesting = :flat builds a single level at ESUB_ARM" maxlog = 1
+    _warn_inert_elasticity(mm, sym)
     e = _elast_entry(sym)
     e === nothing && refuse("$sym has no indexed base; use set_elasticity!")
     d = mm.d
@@ -507,6 +569,7 @@ function set_labour!(mm::MacroModel, lc::LabourClosure)
         refuse("labour_axis is structural; rebuild to change it")
     lc.wedge == mm.opts.labour.wedge ||
         refuse("wedge is structural; rebuild to change it")
+    _check_floor_lag(mm.d, mm.opts, lc)
     d, R = mm.d, length(mm.d.regions)
     SK = d.skills
     lax = labour_axis(mm.opts)
@@ -517,7 +580,8 @@ function set_labour!(mm::MacroModel, lc::LabourClosure)
     labm(lc.alpha, "labour alpha")
     labm(lc.gamma, "labour gamma")
     l = mm.opts.labour
-    l.alpha, l.beta, l.gamma, l.sigma = lc.alpha, lc.beta, lc.gamma, lc.sigma
+    l.alpha, l.beta, l.gamma, l.sigma, l.floor_lag =
+        lc.alpha, lc.beta, lc.gamma, lc.sigma, lc.floor_lag
     ri(rr) = findfirst(==(rr), d.regions)
     brg = mm.opts.behavioural_regions === nothing ? d.regions :
           [r for r in d.regions if r in mm.opts.behavioural_regions]

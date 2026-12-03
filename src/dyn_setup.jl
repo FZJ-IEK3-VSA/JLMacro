@@ -151,8 +151,7 @@ function _dyn_labour(dc)
     l0_r = [sum(d.l0[sectors_in(d, ri)]) for ri in 1:R]
     l0k = [[sum(d.l0_skill[sectors_in(d, ri), k]) for k in 1:NSK] for ri in 1:R]
     # persons in the labour force: employed heads over the benchmark employment rate
-    n0k = [[sum(d.emp0_skill[sectors_in(d, ri), k]) / (1 - mm.u0[ri, k]) for k in 1:NSK]
-           for ri in 1:R]
+    n0k = (lf = labour_force0(d, mm.u0); [lf[ri, :] for ri in 1:R])
     moves(k) = all(l0k[ri][k] > 0 for ri in migi)
     # a pinned wage makes the real-wage term the deflator's reciprocal; by skill, per tier
     if mig && dyn.mig_signal === :additive && any(!=(0), ew)
@@ -256,17 +255,20 @@ function _dyn_allocation(dc)
     if partial
         elm = _lab_matrix(mm.opts.esub_lab_cet, lax, R, NSK)
         fast = [S[j] for j in 1:nS if max(hs[j], fs[j]) >= 2 * minimum(elm[d.region_of[j], lks])]
-        isempty(fast) || @warn "hire or fire speed at or above twice the labour \
-            transformation elasticity in $(join(first(fast, 3), ", ")); the share drift \
-            may not converge" maxlog = 1
+        if !isempty(fast)
+            msg = "hire or fire speed at or above twice the labour transformation elasticity \
+                in $(join(first(fast, 3), ", ")); the share drift may not converge"
+            # keyed by its text: each set of fast sectors warns once a session
+            @warn msg _id = msg maxlog = 1
+        end
     end
-    omp = zeros(nS)      # last period's sector wage gap, for the divergence warning
-    grow = zeros(Int, nS)
+    watch = _DriftWatch(nS, R)
+    lprev = ones(nS)                   # the drifted sector labour scales a period earlier
     inv_ret && pub && mm.opts.investment_pool == :regional &&
         refuse("investment_allocation = :returns reallocates the pool across regions, \
             which investment_pool = :regional pins to each region's own savings; use \
             the national pool")
-    return (; inv_ret, capk_cet, splitk, partial, hs, fs, lks, lb0, omp, grow)
+    return (; inv_ret, capk_cet, splitk, partial, hs, fs, lks, lb0, watch, lprev)
 end
 
 "Household, transfer and agent state."
@@ -392,7 +394,7 @@ function _dyn_finance(dc)
                       fill(max(sum(d.bhi_r), 1e-9), nagent)
     gov_scale(ri) = 1 + _perreg(dyn.gov_income_elasticity, ri) *
                     ((gov_regional ? Yinc[Rg[ri]] + d.wedge_r[ri] :
-                      sum(values(Yinc)) + sum(d.wedge_r)) / base_gov_income[ri] - 1)
+                      sum(Yinc[r] for r in Rg) + sum(d.wedge_r)) / base_gov_income[ri] - 1)
     # the period-one fit, the last period's drivers, those of the last reading and its state
     nfa_fit, nfa_drivers, nfa_regime, nfa_read = (Ref{Any}(nothing) for _ in 1:4)
     nfa_update = Ref(_nfa_rereads(mm.opts, dyn, d))
@@ -521,7 +523,10 @@ function _copies(mm, dyns; hold = false, hold_debt = false, noise = false, asset
     # the base records its capital and debt paths and every perturbed copy is held on them
     kp = hold ? Any[] : nothing
     dp = hold_debt ? Vector{Float64}[] : nothing
-    cs = [_start_run(deepcopy(mm), dy; capital_path = kp, debt_path = dp, assets) for dy in dyns]
+    # the copies of one measurement warn of their drift once between them
+    tok = Ref(false)
+    cs = [_start_run(deepcopy(mm), dy; capital_path = kp, debt_path = dp, assets, role = :copy,
+                     report = tok) for dy in dyns]
     noise && _displace_starts!(cs[end].M)
     return cs
 end
@@ -903,7 +908,7 @@ function _twin(dc, tmm)
                  measurement_hold = dflt.measurement_hold,
                  nfa_rate_update = nfa === nothing ? dyn.nfa_rate_update : :benchmark)
     tw = _start_run(tmm, tdyn; measured = (; nfa, steer = nothing), capital_path,
-                    debt_path, assets = dyn.measurement_hold === :assets)
+                    debt_path, assets = dyn.measurement_hold === :assets, role = :twin)
     tw.steer_th .= 0.0
     return tw
 end
@@ -978,6 +983,19 @@ function _frozen(dyn, t)
                        if getfield(dyn, f) !== nothing)...)
 end
 
+"Make the deep copy c of a run one of `_fork_root`'s copies, held on the paths kp, dp and fz."
+function _root_copy!(c, kp, dp, fz, mu)
+    c.nfa_update[] = false
+    c.steer_q[] = nothing
+    c.assets[] = c.dyn.measurement_hold === :assets
+    mu === nothing || (c.nfamu .= mu)
+    vals = getfield(c, :vals)
+    vals[:capital_path], vals[:debt_path], vals[:dyn] = kp, dp, fz
+    vals[:report] = Ref(true)    # copies neither probe nor report the run's drift
+    vals[:role] = :copy          # a refused period throws, as on the measurements' copies
+    return c
+end
+
 "Own roots to order L and their errors per stock shift, on copies held at this period's drivers."
 function _fork_root(dc, L; mu = nothing, shifts = (nothing,))
     (; d, mm, dyn, steer_twin) = dc
@@ -998,14 +1016,7 @@ function _fork_root(dc, L; mu = nothing, shifts = (nothing,))
     end
     kp, dp = Any[nothing for _ in 1:s], Any[nothing for _ in 1:s]
     fz = _frozen(dyn, s)
-    for c in cs
-        c.nfa_update[] = false
-        c.steer_q[] = nothing
-        c.assets[] = dyn.measurement_hold === :assets
-        mu === nothing || (c.nfamu .= mu)
-        vals = getfield(c, :vals)
-        vals[:capital_path], vals[:debt_path], vals[:dyn] = kp, dp, fz
-    end
+    foreach(c -> _root_copy!(c, kp, dp, fz, mu), cs)
     # a set's shift moves all its copies alike, so it cancels in the set's differences
     for (b, x) in enumerate(shifts)
         o = (b - 1) * m
@@ -1176,8 +1187,8 @@ function _dyn_receipts(dc)
     under(N, rb) = N isa MPSGE.Input && blocknest(rb) in MPSGE.parent_name_chain(N)
     ivx = isempty(blkbase) ? nothing :
         Dict(rb => (sum(compensated_demand(N; depth = 0) * MPSGE.unit_cost_function(N)
-                        for c in MPSGE.commodities(M[:IA]) for N in MPSGE.netputs(M[:IA], c)
-                        if under(N, rb)) * M[:IA], e, q)
+                        for c in sort!(MPSGE.commodities(M[:IA]); by = MPSGE.name)
+                        for N in MPSGE.netputs(M[:IA], c) if under(N, rb)) * M[:IA], e, q)
              for (rb, e, _, q) in last(blkbase[findfirst(b -> b[1] === :IA, blkbase)]))
     # each region's investment volume: its block's expenditure over its unit cost, per benchmark
     ivol = ivx === nothing ? nothing :
@@ -1369,8 +1380,9 @@ function _dyn_duties(dc)
     end
     # the fiscal and budget iterations re-enter this, so the keys resolve their indices once
     TKX = [(k, findfirst(==(k[1]), S), findfirst(==(k[2]), Rg), v)
-           for (k, v) in mm.opts.tariff]
-    MDX = [(s, findfirst(==(s), S), v) for (s, v) in mm.opts.import_duty]
+           for (k, v) in sort!(collect(mm.opts.tariff); by = first)]
+    MDX = [(s, findfirst(==(s), S), v)
+           for (s, v) in sort!(collect(mm.opts.import_duty); by = first)]
     "Nominal duty receipts raised in regions rs; tariff, border and import cells alike."
     function tariffrev(rs)
         tot = 0.0
@@ -1620,8 +1632,10 @@ function _dyn_anchor(dc)
         cbsplit && cbcol && set_value!(M[:CBX][Rg[ri]], cbflow[ri])
         return
     end
+    # the level a run under anchor = :off leaves free, which the period refusals note
+    adrift = lagged && dyn.anchor === :off && unanchored
     return (; kinc, netprop, csavr, use_resid, active, bresid, cbsplit, cbcol, cbx, cbrule,
-              cbflow, setcons!)
+              cbflow, setcons!, adrift)
 end
 
 "Anticipated receipts and the government under-delivery residual."
@@ -1699,6 +1713,7 @@ function _dyn_lags(dc)
     needgdpn = tgt == :gdp_share || dyn.debt_target !== nothing
     nvsc = ones(pub ? R : 1)              # inventory scale, the previous real output index
     bur0 = benefit_ur0(d, mm.opts)
+    mur0 = aggregate_ur0(d, mm.opts)
     fiscb = (tyb = tyb, tyd = tyd, bshr = bshr, payf0 = payf0, brule = mm.opts.benefit_rule)
     ur_prev = Dict(Rg[ri] => bur0[ri] for ri in 1:R)
     wbill_prev = Dict(Rg[ri] => l0_r[ri] for ri in 1:R)
@@ -1710,7 +1725,7 @@ function _dyn_lags(dc)
               -sum(value(M[:FSAV][x]) for x in Rg if x != resd)
     return (; rowdem, pg_lag, pinv_lag, pnv_lag, pfx_prev, blkp_lag, relq, relv, relg_lag, reli_lag,
               reln_lag, tgt,
-              NRGd, ca0d, gdpn0, gdpn_prev, needgdpn, nvsc, bur0, fiscb, ur_prev, wbill_prev, fsav)
+              NRGd, ca0d, gdpn0, gdpn_prev, needgdpn, nvsc, mur0, fiscb, ur_prev, wbill_prev, fsav)
 end
 
 "Production-side product: the period's flows, their value at given prices, and the chain."
@@ -1751,7 +1766,7 @@ function _dyn_product(dc)
         end
         # an unnested national activity's goods sit in the first buyer column, shared by bshare
         F, Fm = zeros(nS, R, 3), zeros(R, 3)
-        acts = mm.opts.les ? [(M[:HT][k], r, 1) for ((_, r), k) in mm.ht] :
+        acts = mm.opts.les ? [(M[:HT][k], r, 1) for ((_, r), k) in _ht_pairs(mm)] :
                              [(M[:CA][Rg[r]], r, 1) for r in 1:R]
         pub ? append!(acts, [(M[k == 2 ? :GA : :IA][Rg[r]], r, k) for r in 1:R, k in 2:3]) :
               append!(acts, [(M[k == 2 ? :GA : :IA], 1, k)

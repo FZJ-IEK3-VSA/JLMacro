@@ -21,6 +21,15 @@ function _spec_labour(d, bld)
     check_option(opts.participation, :participation)
     check_option(opts.labour_mobility, :labour_mobility)
     check_option(opts.heads_basis, :heads_basis)
+    check_option(opts.ur_aggregate, :ur_aggregate)
+    opts.ur_aggregate === :wage_bill || by_skill ||
+        refuse("ur_aggregate = :$(opts.ur_aggregate) weights the tier rates of labour_slack = \
+            :by_skill, and :regional has one rate per region; drop it")
+    check_option(opts.benefit_aggregate, :benefit_aggregate)
+    check_option(opts.benefit_rule, :benefit_rule)
+    opts.benefit_aggregate === :auto || by_skill && opts.benefit_rule === :replacement ||
+        refuse("benefit_aggregate weights the tier rates of a benefit_rule = :replacement \
+            outlay under labour_slack = :by_skill, and this model pays no such outlay; drop it")
     check_option(opts.labour.ur0_missing, :ur0_missing)
     opts.heads_basis === :supply || opts.labour_mobility === :perfect ||
         refuse("heads_basis = :$(opts.heads_basis) reads the sector wage varieties, which \
@@ -199,10 +208,42 @@ function _spec_sets(bld)
     pasel = opts.passive_labour == :elastic
     rg(j) = Rg[d.region_of[j]]
     Jr = Dict(r => sectors_in(d, findfirst(==(r), Rg)) for r in Rg)
+    # a behavioural region's wage curve needs a wage bill to price, in the skill accounts too
+    bare = [r for r in BRG
+            if !(sum(d.l0[Jr[r]]) > 0 && (!opts.skills || sum(d.l0_skill[Jr[r], :]) > 0))]
+    isempty(bare) || refuse("no wage bill in $(join(bare, ", ")), so no wage curve there clears \
+        a labour market; name the other regions in behavioural_regions")
+    # under :by_skill each tier's own wage curve needs a tier bill to price
+    unbilled = opts.labour_slack === :by_skill ?
+        ["$r $k" for r in BRG for (ki, k) in enumerate(d.skills)
+         if !(sum(d.l0_skill[Jr[r], ki]) > 0) && sum(d.emp0_skill[Jr[r], ki]) > 0] : String[]
+    isempty(unbilled) || refuse("no wage bill for the heads of $(join(unbilled, ", ")), so no \
+        wage curve there clears a labour market; give them a wage bill or name the other regions \
+        in behavioural_regions")
     gu = cfg.gu
     fxbig = FX_ENDOWMENT * d.xtot
     return (; S, Rg, U0, ridx, u0, BG, n, R, CTG, corptax, resid, BRG, PRG, beh, pasel, rg, Jr,
               gu, fxbig)
+end
+
+"Behavioural regions, or region-skill cells under :by_skill, with ur0 at or below floor `G`."
+function _floor_breaches(bld, G)
+    (; d, BRG, U0, ridx, by_skill) = bld
+    by_skill || return [r for r in BRG if U0[ridx(r), 1] <= G[ridx(r)]]
+    return ["$r $k" for r in BRG for (ki, k) in enumerate(d.skills)
+            if U0[ridx(r), ki] <= G[ridx(r), ki]]
+end
+
+"Lower bounds on UR or URS for the build; refuses ur0 at or below its floor."
+function _spec_floor(bld)
+    (; d, opts, by_skill) = bld
+    F = ur_floor_matrix(d, opts)
+    G = by_skill ? F : regional_ur_floor(F)
+    low = _floor_breaches(bld, G)
+    isempty(low) || refuse("ur_floor lies on or above ur0 in $(join(low, ", ")); the \
+        benchmark rate must sit above its floor")
+    _check_floor_lag(d, opts, opts.labour)
+    return (; urlb = _ur_bound.(G))
 end
 
 "Refuse a scaled fiscal instrument whose own base is not positive."
@@ -251,6 +292,7 @@ function _spec_production(bld)
             production = $(opts.production) does not build")
     opts.skills || opts.skill_nesting == :flat ||
         refuse("skill_nesting = :nested splits the skill nest, which skills = false does not build")
+    _warn_inert_nests(opts)
     return (; CAPS, augment)
 end
 

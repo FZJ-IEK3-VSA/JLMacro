@@ -11,10 +11,13 @@ Base.@kwdef mutable struct LabourClosure
     labour_axis::Symbol = :auto
     ur0_missing::Symbol = :default
     wedge::Symbol = :none            # :income_tax prices the net wage into the curve
+    # :lifted lags the wage the period clears at with its floors lifted, where one binds
+    floor_lag::Symbol = :realised
     LabourClosure(alpha, beta, gamma, sigma, ur0, deflator, labour_axis, ur0_missing,
-                  wedge) =
+                  wedge, floor_lag) =
         new(_lcv(alpha), _lcv(beta), _lcv(gamma), _lcv(sigma),
-            ur0 isa Symbol ? ur0 : _lcv(ur0), deflator, labour_axis, ur0_missing, wedge)
+            ur0 isa Symbol ? ur0 : _lcv(ur0), deflator, labour_axis, ur0_missing, wedge,
+            floor_lag)
 end
 
 "Normalise a wage-closure field, keeping an array an array."
@@ -72,10 +75,9 @@ Base.@kwdef struct ModelOptions
     carbon_import_content::Dict{String,Float64} = Dict{String,Float64}()
     export_transform::Symbol = :none
     esub_cet::Union{Float64,Vector{Float64},Matrix{Float64}} = ESUB_CET_DEFAULT
-    # the ETS clears by a secant on the price
     carbon::Symbol = :none
     carbon_revenue::Symbol = :government
-    ets_clearing::Symbol = :secant
+    ets_clearing::Symbol = :secant      # :auxiliary clears the ETS by a cap row, not a secant
     carbon_basket::Symbol = :co2
     carbon_levy::Symbol = :output
     gwp::NamedTuple{(:ch4, :n2o, :sf6, :hfc, :pfc),NTuple{5,Float64}} = GWP_DEFAULT
@@ -108,6 +110,7 @@ Base.@kwdef struct ModelOptions
     corporate_tax_basis::Symbol = :source      # :residence taxes received corporate income
     corporate_saving::Symbol = :household      # :pool pools the retention, :enterprise saves it apart
     corporate_cfc::Symbol = :replacement       # :retention saves corporate cfc in the retention
+                                               # (a :rental fund always saves it in the retention)
     corporate_cfc_basis::Symbol = :share       # :surplus scales cfc by the corporate surplus
     price_anchor::Symbol = :index              # :none builds no scale on the lagged budgets
     deficit_closure::Symbol = :auto            # :realised under fiscal = :deficit, else :anticipated
@@ -125,11 +128,15 @@ Base.@kwdef struct ModelOptions
     gov_scaling::Symbol = :national
     skills::Bool = false
     labour_slack::Symbol = :regional
+    # :none | :data | floor on UR or URS, per skill or (region, skill); NaN sets none
+    ur_floor::Union{Symbol,Float64,Vector{Float64},Matrix{Float64}} = :none
     participation::Symbol = :fixed
     # scalar, per region, or per (region, skill) under :by_skill
     part_elasticity::Union{Float64,Vector{Float64},Matrix{Float64}} = PART_ELASTICITY_DEFAULT
     labour_mobility::Symbol = :perfect
     heads_basis::Symbol = :supply
+    ur_aggregate::Symbol = :wage_bill          # :heads weights the tier rates by labour force
+    benefit_aggregate::Symbol = :auto          # the benefit's tier weights; :auto follows ur_aggregate
     # scalar, or per (region, skill); a bare vector keys on `labour_axis`
     esub_lab_cet::Union{Float64,Vector{Float64},Matrix{Float64}} = ESUB_LAB_CET_DEFAULT
     esub_cap_cet::Union{Float64,Vector{Float64}} = ESUB_CAP_CET_DEFAULT
@@ -140,6 +147,7 @@ Base.@kwdef struct ModelOptions
     household::Symbol = :propensity
     investment::Symbol = :budget
     johansen_scaling::Symbol = :proportional
+    # :auto: replacement cost under the propensity, else none; :rental scales with capital income
     depreciation_fund::Symbol = :auto
     propensity_source::Symbol = :residual
     observed_saving::Symbol = :adjusted       # :disposable reads B6N less P3 in place of B8N
@@ -552,11 +560,14 @@ const OPTION_VALUES = (
     labour_mobility = (:perfect, :cet),
     labour_reallocation = (:instant, :partial),
     heads_basis = (:supply, :demand, :demand_billed),
+    ur_aggregate = (:wage_bill, :heads),
+    benefit_aggregate = (:auto, :wage_bill, :heads),
     ur0_missing = (:default, :error),
     passive_labour = (:fixed, :elastic),
     labour_deflator = (:cpi, :consumer_price),
     labour_axis = (:auto, :region, :skill),
     labour_wedge = (:none, :income_tax),
+    labour_floor_lag = (:realised, :lifted),
     external_balance = (:fixed_savings, :fixed_rer),
     external_numeraire = (:cpi, :wage),
     external_scope = (:auto, :regional),
@@ -633,6 +644,8 @@ const OPTION_VALUES = (
     armington_band = (:none, :estimates),
     measure = (:scenario, :draw),
     tax_floor = (:held, :scaled),
+    self_employed_labour = (:excluded, :proportional),
+    accounts_check = (:warn, :refuse),
 )
 
 "A setting refused before it runs, or a measurement refused on what it reads."
@@ -659,6 +672,7 @@ function check_labour(lc::LabourClosure)
     all(>=(0), lc.beta) || refuse("labour beta must be non-negative")
     all(x -> 0 <= x <= 1, lc.gamma) || refuse("labour gamma must lie in [0, 1]")
     all(x -> 0 <= x <= 1, lc.sigma) || refuse("labour sigma must lie in [0, 1]")
+    check_option(lc.floor_lag, :labour_floor_lag)
     return nothing
 end
 

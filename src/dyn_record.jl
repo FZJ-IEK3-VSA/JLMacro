@@ -4,7 +4,7 @@
 function _aggregates(dc, pp)
     (; rowdem, M, fsav, hhcarb, mm, Rg, pub, R, IVR, pb, nb, g_base, i_base, n_base, d, dyn,
        g_net, i_net, n_net, keep_external, miv, S, natfx) = dc
-    exports = sum(value(x) for x in values(rowdem); init = 0.0)
+    exports = sum(value(rowdem[s]) for s in S if haskey(rowdem, s); init = 0.0)
     creal = sum((_cbud(mm, r) + fsav(r) + hhcarb(ri)) / consumer_price(mm, r)
                 for (ri, r) in enumerate(Rg))
     if pub
@@ -38,7 +38,7 @@ function _aggregates(dc, pp)
     if keep_external
         hh_imp = mm.opts.les ?
             sum(_value(compensated_demand(M[:HT][k], M[:PFX]; depth = 0)) *
-                value(M[:HT][k]) for k in values(mm.ht)) :
+                value(M[:HT][k]) for (_, k) in _ht_pairs(mm)) :
             sum(_value(compensated_demand(M[:CA][r], M[:PFX]; depth = 0)) *
                 value(M[:CA][r]) for r in Rg)
         imports = sum(import_value(mm, miv, j) for j in eachindex(S)) +
@@ -382,7 +382,9 @@ function _regional_rows!(dc, pp)
         agg_gdpr += gdpr
         pcons[r] = consumer_price(mm, r)
         wage_prev[r] = wage_index(mm, r)
-        _behavioural(mm, r) && (ur_prev[r] = unemployment_rate(mm, r))
+        # the lagged benefit's rate, on the benefit's own weights
+        _behavioural(mm, r) &&
+            (ur_prev[r] = unemployment_rate(mm, r; field = _benefit_field(mm.opts)))
         wbill_prev[r] = wbill
             _labour_drift!(dc, pp, r, J)
         by_skill && (wage_prev_s[r] .= [value(M[:PLS][r, k]) for k in d.skills])
@@ -402,28 +404,201 @@ end
 
 "Drift of the sector labour shares on this period's sector wage gaps."
 function _labour_drift!(dc, pp, r, J)
-    (; partial, dyn, lks, mm, M, d, lb0, lscj, hs, fs, grow, omp, S) = dc
+    (; partial, dyn, lscj, lprev, hs, fs, watch, d) = dc
     (; t) = pp
     if partial && t < dyn.n_periods
+        watch.period == t || _watch_drivers!(watch, _drift_drivers(dc, t), t)
         # this period's sector wage against the transformation index drifts the share
         for j in J
-            om, wt = 0.0, 0.0
-            for k in lks
-                id = get(mm.lcj, (j, k), 0)
-                id == 0 && continue
-                wref = mm.opts.skills ? value(M[:PLS][r, d.skills[k]]) : value(M[:PL][r])
-                om += lb0(j, k) * log(value(M[:PLJ][id]) / wref)
-                wt += lb0(j, k)
-            end
-            wt > 0 || continue
-            om /= wt
+            om = _sector_gap(dc, r, j)
+            om === nothing && continue
+            _watch_gain!(watch, j, om, t, hs[j], fs[j], d.region_of[j])
+            lprev[j] = lscj[j]
             lscj[j] *= exp((om > 0 ? hs[j] : fs[j]) * om)
-            grow[j] = abs(om) > abs(omp[j]) + 1e-12 && omp[j] != 0 ? grow[j] + 1 : 0
-            grow[j] >= 2 && @warn "period $t: the sector wage gap of $(S[j]) has \
-                widened for two periods; the share drift is diverging" maxlog = 1
-            omp[j] = om
+            _watch_gap!(watch, j, om, t, hs[j], fs[j])
         end
     end
+end
+
+"Sector j's wage against the labour transformation index of region r; nothing where it hires none."
+function _sector_gap(dc, r, j)
+    (; lks, mm, M, d, lb0) = dc
+    om, wt = 0.0, 0.0
+    for k in lks
+        id = get(mm.lcj, (j, k), 0)
+        id == 0 && continue
+        wref = mm.opts.skills ? value(M[:PLS][r, d.skills[k]]) : value(M[:PL][r])
+        om += lb0(j, k) * log(value(M[:PLJ][id]) / wref)
+        wt += lb0(j, k)
+    end
+    return wt > 0 ? om / wt : nothing
+end
+
+"Every sector's gap in the solution in hand, into `v`; NaN where a sector hires none."
+function _note_gaps!(dc, v)
+    (; Rg, d) = dc
+    for (ri, r) in enumerate(Rg), j in sectors_in(d, ri)
+        g = _sector_gap(dc, r, j)
+        v[j] = g === nothing ? NaN : g
+    end
+    return v
+end
+
+"Re-solve period t at last period's sector labour scales, note the gaps, restore the scales."
+function _drift_probe!(dc, t)
+    (; partial, dyn, lscj, lprev, watch, M, S, report) = dc
+    watch.probed = 0
+    partial && !report[] && 2 < t < dyn.n_periods && lscj != lprev || return
+    P = [M[:LSCJ][s] for s in S]
+    held = [p.value for p in P]
+    foreach((p, s, l) -> set_value!(p, dyn.lref_sector(s, t) * l), P, S, lprev)
+    solve!(M; cumulative_iteration_limit = SOLVE_ITERATION_LIMIT, nms = "yes")
+    ok = termination_status(jump_model(M)) in (LOCALLY_SOLVED, OPTIMAL)
+    ok && _note_gaps!(dc, watch.probe)
+    foreach(set_value!, P, held)
+    watch.probed = ok ? t : 0
+    return
+end
+
+"Note the gaps of period t's first solve, against which the probe's are read."
+function _drift_first!(dc, t, st)
+    (; partial, watch) = dc
+    partial && watch.probed == t || return
+    st in (LOCALLY_SOLVED, OPTIMAL) ? _note_gaps!(dc, watch.first) : (watch.probed = 0)
+    return
+end
+
+"The exogenous paths' values in period t: the drivers, and from period two the targets."
+function _drift_drivers(dc, t)
+    (; dyn, mm, Rg, tgt, NRGd) = dc
+    v = _driver_values(dc, dyn, t)
+    t > 1 || return v
+    tgt === :path && append!(v, (Float64(dyn.ca_path(r, t)) for r in NRGd))
+    dyn.debt_target === nothing ||
+        append!(v, (Float64(dyn.debt_target(a, t))
+                    for a in (mm.opts.public_agents === :regional ? Rg : [""])))
+    return v
+end
+
+"Sector wage gaps a run's share drift has read, the drivers it read them under, and its candidates."
+mutable struct _DriftWatch
+    gap1::Vector{Float64}       # last period's gap, zero below the floor
+    gap2::Vector{Float64}       # the gap the period before
+    peak::Vector{Float64}       # largest |gap| of the swing under way
+    # peak of the last finished swing of each sign: column 1 positive, 2 negative
+    lastpeak::Matrix{Float64}
+    drivers::Vector{Float64}    # the exogenous paths of the last period read
+    period::Int                 # that period
+    moved::Tuple{Bool,Bool}     # whether the paths moved into the period before it, and into it
+    cand::Vector{Tuple{Int,Int,Float64,Symbol}}   # period, sector, size and kind of each candidate
+    gmax::Float64               # largest |gap| the run has read
+    probed::Int                 # the period the probe read, zero where it read none
+    probe::Vector{Float64}      # the gaps under last period's labour scales
+    first::Vector{Float64}      # the gaps of the period's first solve
+    last::Vector{Float64}       # last period's gaps
+    # log |gain| of each sector's last readings but one, NaN where unread or on spillover
+    glog::Matrix{Float64}
+    gsize::Matrix{Float64}      # the gaps those readings were taken on
+    # per region, largest |gap| of the sectors the drift moves: row 1 this period, row 2 the last
+    pmax::Matrix{Float64}
+    pperiod::Vector{Int}        # the period being read in each region
+end
+_DriftWatch(n, R = 1) = _DriftWatch(zeros(n), zeros(n), zeros(n), zeros(n, 2), Float64[], 0,
+                             (false, false), Tuple{Int,Int,Float64,Symbol}[], 0.0, 0,
+                             fill(NaN, n), fill(NaN, n), zeros(n),
+                             fill(NaN, DRIFT_GAIN_READINGS - 1, n),
+                             zeros(DRIFT_GAIN_READINGS - 1, n), zeros(2, R), zeros(Int, R))
+
+"Two values of a path that differ by no more than rounding."
+_same(a, b) = isequal(a, b) ||
+              isfinite(a) && isfinite(b) && abs(a - b) <= DRIFT_STEP_RTOL * max(abs(a), abs(b))
+
+"Note the exogenous paths `v` of period t; where they moved, every sector's swings start afresh."
+function _watch_drivers!(w::_DriftWatch, v, t)
+    m = w.period > 0 && !(length(v) == length(w.drivers) && all(_same.(v, w.drivers)))
+    w.moved = (w.moved[2], m)
+    w.drivers, w.period = v, t
+    m && (fill!(w.peak, 0.0); fill!(w.lastpeak, 0.0))
+    return
+end
+
+"Note sector j's gap and its candidate events: unslowed same-sign growth, or a widening swing."
+function _watch_gap!(w::_DriftWatch, j, gap, t, hs, fs)
+    moves(x) = (x > 0 ? hs : fs) > 0
+    # a sector the drift never moves sets no floor
+    (hs > 0 || fs > 0) && (w.gmax = max(w.gmax, abs(gap)))
+    g = abs(gap) >= DRIFT_WARN_FLOOR ? Float64(gap) : 0.0
+    a, g1, g2 = abs(g), w.gap1[j], w.gap2[j]
+    # drop growth candidates whose gap has since fallen or turned
+    filter!(c -> !(c[2] == j && c[4] === :growth && (sign(g) != sign(c[3]) || a < abs(c[3]))),
+            w.cand)
+    g != 0 && sign(g) == sign(g1) == sign(g2) && !any(w.moved) && moves(g) &&
+        a - abs(g1) >= (1 - DRIFT_GROWTH_RTOL) * (abs(g1) - abs(g2)) && abs(g1) > abs(g2) &&
+        push!(w.cand, (t, j, g, :growth))
+    if g1 != 0 && sign(g) != sign(g1)
+        k = g1 > 0 ? 1 : 2
+        p, q = w.peak[j], w.lastpeak[j, k]
+        # sized by the earlier, smaller swing
+        p > q > 0 && moves(g1) && push!(w.cand, (t, j, q, :swing))
+        w.lastpeak[j, k] = p
+    end
+    w.peak[j] = sign(g) == sign(g1) ? max(w.peak[j], a) : a
+    w.gap2[j], w.gap1[j] = g1, g
+    return
+end
+
+"Note j's gap and gain; candidate where the last DRIFT_GAIN_READINGS gains pass DRIFT_GAIN_TOL."
+function _watch_gain!(w::_DriftWatch, j, gap, t, hs, fs, ri = 1)
+    if w.pperiod[ri] != t
+        w.pmax[2, ri], w.pmax[1, ri], w.pperiod[ri] = w.pmax[1, ri], 0.0, t
+    end
+    (hs > 0 || fs > 0) && (w.pmax[1, ri] = max(w.pmax[1, ri], abs(gap)))
+    x = w.last[j]
+    p = w.probed == t && abs(x) >= DRIFT_WARN_FLOOR && (x > 0 ? hs : fs) > 0 ?
+        1 + (w.first[j] - w.probe[j]) / x : NaN
+    big = abs(x) >= DRIFT_GAIN_SHARE * w.pmax[2, ri]
+    v = big && isfinite(p) && p != 0 ? log(abs(p)) : NaN
+    lg, sz = view(w.glog, :, j), view(w.gsize, :, j)
+    # an unread or spillover reading (NaN) in the window leaves no candidate
+    (v + sum(lg)) / DRIFT_GAIN_READINGS > log1p(DRIFT_GAIN_TOL) &&
+        push!(w.cand, (t, j, min(abs(x), minimum(sz; init = Inf)), :gain))
+    if !isempty(lg)
+        lg[1:(end - 1)] .= lg[2:end]
+        sz[1:(end - 1)] .= sz[2:end]
+        lg[end], sz[end] = v, abs(x)
+    end
+    w.last[j] = gap
+    return
+end
+
+"The candidate events that clear the floor set by the run's largest gap."
+_drift_events(w::_DriftWatch) = filter(c -> abs(c[3]) >= DRIFT_WARN_SHARE * w.gmax, w.cand)
+
+"Warn once where the run's share drift diverged, naming the run and counting its events."
+function _drift_report(dc)
+    (; partial, watch, role, report, S) = dc
+    partial || return
+    ev = _drift_events(watch)
+    (isempty(ev) || report[]) && return
+    report[] = true
+    t, j = ev[1][1], ev[1][2]
+    run = role === :twin ? "the steering twin" : role === :copy ? "a measurement copy" : "the run"
+    @warn "the sector labour share drift of $run diverges: $(length(ev)) event(s) in \
+        $(length(unique(c[2] for c in ev))) sector(s), the first in $(S[j]) at period $t, where \
+        a sector wage gap grows without slowing or swings wider than its last swing while the \
+        drivers are still, or where the drift, solved again each period on last period's \
+        shares, multiplies a gap by more than one a period on average over \
+        $DRIFT_GAIN_READINGS periods; lower hire_speed and fire_speed, or look for what feeds \
+        the shares back on the sector wages"
+    return
+end
+
+"Report the drift of a run that stops early, and of its twin."
+function _drift_stop(dc)
+    _drift_report(dc)
+    tw = dc.steer_twin[]
+    tw === nothing || _drift_report(tw)
+    return
 end
 
 "Regional and sector capital accumulation, and the replacement rule's lagged rate."
@@ -547,7 +722,7 @@ end
 
 "Migration of the labour stocks into the next period."
 function _migrate!(dc, pp)
-    (; mig, dyn, Rg, l0k, n0k, pop, migi, mm, R, ew, eu, bur0, NSK, d, pop_s, M, by_skill) = dc
+    (; mig, dyn, Rg, l0k, n0k, pop, migi, mm, R, ew, eu, mur0, NSK, d, pop_s, M, by_skill) = dc
     (; t) = pp
     if mig && t < dyn.n_periods
         # rates demeaned over the pool alone, deflated by the wage curve's own index
@@ -560,7 +735,7 @@ function _migrate!(dc, pp)
             wrl = [wage_index(mm, Rg[ri]) / wage_deflator(mm, Rg[ri]) for ri in migi]
             url = [unemployment_rate(mm, Rg[ri]) for ri in migi]
             rates = zeros(R)
-            rates[migi] .= _mig_rates(ew[migi], eu[migi], dyn, lw, wrl, url, bur0[migi])
+            rates[migi] .= _mig_rates(ew[migi], eu[migi], dyn, lw, wrl, url, mur0[migi])
             pop .*= migfac(rates)
         else
             for k in 1:NSK
@@ -588,4 +763,58 @@ function _push_agg!(dc, pp)
     push!(agg, (period = t, gdp = agg_gdp, consumption = agg_con,
                 government = agg_gov, investment = agg_inv, inventories = agg_nva,
                 exports = agg_exp, imports = agg_imp, co2 = agg_co2, ev = agg_ev))
+end
+
+"Wages and deflators of the period re-solved with its floors lifted where one binds, else nothing."
+function _lifted_lags(dc, pp)
+    (; M, mm, d, xs, lalpha, by_skill) = dc
+    (; t, ps) = pp
+    mm.opts.labour.floor_lag === :lifted && !all(iszero, lalpha) || return nothing
+    cells = floored_cells(d, mm.opts)
+    ur(r, k) = MPSGE.get_variable(k === nothing ? M[:UR][r] : M[:URS][r, k])
+    any(value(ur(r, k)) <= f + FLOOR_BIND_ATOL for (r, k, f) in cells) || return nothing
+    x, x0 = value.(xs), start_value.(xs)
+    # both solves run at the fixed values the period was last solved at
+    fx = [v for v in xs if is_fixed(v) && fix_value(v) != value(v)]
+    fv = fix_value.(fx)
+    foreach(v -> fix(v, value(v); force = true), fx)
+    set_start_value.(xs, x)
+    foreach(c -> set_lower_bound(ur(c[1], c[2]), UR_FLOOR), cells)
+    st = _solve!(M, ps)
+    if st ∉ (LOCALLY_SOLVED, OPTIMAL)
+        set_start_value.(xs, x)
+        st = _solve!(M, ps; nms = "no")
+    end
+    lags = nothing
+    if st in (LOCALLY_SOLVED, OPTIMAL)
+        lags = Dict(r => (wage_index(mm, r),
+                          by_skill ? [value(M[:PLS][r, k]) for k in d.skills] : nothing,
+                          wage_deflator(mm, r)) for r in d.regions if _behavioural(mm, r))
+    else
+        @warn "period $t: the period does not solve with its floors lifted ($st); its \
+            realised wages are lagged"
+    end
+    foreach(c -> set_lower_bound(ur(c[1], c[2]), c[3]), cells)
+    set_start_value.(xs, x)
+    st = _solve!(M, ps)
+    st in (LOCALLY_SOLVED, OPTIMAL) ||
+        error("period $t: the period does not solve again at its floors ($st)")
+    dev = maximum(abs.(value.(xs) .- x) ./ max.(1.0, abs.(x)))
+    dev <= FLOOR_RESTORE_RTOL ||
+        error("period $t: the period solves again at its floors $dev away from its solution")
+    foreach((v, f) -> fix(v, f; force = true), fx, fv)
+    set_start_value.(xs, x0)
+    return lags
+end
+
+"Lag the lifted wages and deflators in place of the realised ones."
+function _lift_lags!(dc, lags)
+    lags === nothing && return
+    (; by_skill, wage_prev, wage_prev_s, wdef_prev) = dc
+    for (r, (w, ws, wd)) in lags
+        wage_prev[r] = w
+        by_skill && (wage_prev_s[r] .= ws)
+        wdef_prev[r] = wd
+    end
+    return
 end

@@ -121,11 +121,13 @@ function _spec_household(bld)
     end
     fap = prop ? _cfc_apart(d, opts, corp, dfund) : ones(R)
     ccpair = opts.corporate_saving === :enterprise && _at_replacement(dfund)
-    opts.corporate_cfc === ModelOptions().corporate_cfc || ccpair || refuse("corporate_cfc \
+    # a rental fund leaves corporate cfc in the retention, which :retention names
+    opts.corporate_cfc === ModelOptions().corporate_cfc ||
+        (opts.corporate_saving === :enterprise && dfund !== :none) || refuse("corporate_cfc \
         sets which of the enterprise and depreciation funds saves corporate capital \
         consumption, and corporate_saving = :$(opts.corporate_saving) with the depreciation \
-        fund :$dfund builds no such pair; set corporate_saving = :enterprise and \
-        depreciation_fund = :replacement or :benchmark")
+        fund :$dfund builds no such pair; set corporate_saving = :enterprise and a \
+        depreciation fund")
     opts.corporate_cfc_basis === ModelOptions().corporate_cfc_basis ||
         (opts.corporate_saving === :enterprise && dfund !== :none) ||
         refuse("corporate_cfc_basis sets the corporate share of capital consumption that the \
@@ -512,7 +514,7 @@ function _constrain_household!(M, bld)
     (; prop, ftxaux, fis_itr, opts, Rg, R, d, fsav, htix, gu, n, SK, NSK, Jr, payf, urfkv,
        partv, kinc, ownsplit, resid, ctxrecvv, beh, by_skill, starts, benpar, ben0, itr, invm,
        invreg, vsym, kapf, corp, pub_regional, invv, ancon, dfund, fdep, ccr, ccr0, ty0,
-       gsolve, kret) = bld
+       gsolve, kret, U0) = bld
     (RA, HH, PFX, PDH, PC, CSHK, EPS, SPROP, TYR, YXN, YXR, BEN, FTX, FTXL, PLS, PL, LSC,
      LSCS, UR, URS, OWN, DEPB, CCR, KSC, PINV, CBUD, ANC, AUT, ZSH) =
         _objs(M, :RA, :HH, :PFX, :PDH, :PC, :CSHK, :EPS, :SPROP, :TYR, :YXN, :YXR, :BEN, :FTX,
@@ -521,6 +523,7 @@ function _constrain_household!(M, bld)
     (prop || ftxaux || invm || ancon || gsolve || kret) || return (; hh = nothing)
     bs = benefit_shares(d, opts)
     bur0 = benefit_ur0(d, opts)
+    urw = by_skill ? ur_weights(d, opts, U0; field = _benefit_field(opts)) : nothing
     itv(rr) = fis_itr ? MPSGE.get_variable(itr(rr)) : 0
     # take-home labour income per tier and in total, and the profit the household receives
     labk(rr, k) = (r = findfirst(==(rr), Rg); J = Jr[rr];
@@ -538,7 +541,7 @@ function _constrain_household!(M, bld)
     pcx(r) = opts.les ?
         sum(d.theta_r[i, r] * PDH[htix[(i, r)]] for i in 1:n if d.theta_r[i, r] > 0) : PC[Rg[r]]
     urb(r) = (rr = Rg[r]; !beh(rr) ? bur0[r] : !by_skill ? MPSGE.get_variable(UR[rr]) :
-        (wk = [sum(d.l0_skill[Jr[rr], k]) for k in 1:NSK];
+        (wk = urw[r, :];
          sum(wk[k] * MPSGE.get_variable(URS[rr, SK[k]]) for k in 1:NSK) / sum(wk)))
     # the lagged outlay carries the anchor scale, as every lagged budget does
     benx(r) = benpar ? (ancon ? PFX * BEN[Rg[r]] * ANC : PFX * BEN[Rg[r]]) :
@@ -592,7 +595,8 @@ function _constrain_household!(M, bld)
     zf = map(_Fn(zfx), Rg)
     dep0, ret0 = _startval.(dep), _startval.(ret)
     cck0 = [ccr ? corp.kappa[x] * ccr0[x] * _startval(kinc(Rg[x])) / kapf[x] : 0.0 for x in 1:R]
-    rent0 = _startval.(map(_Fn(rentx), Rg))
+    rent = map(_Fn(rentx), Rg)
+    rent0 = _startval.(rent)
     zb0 = onrent ? rent0 : b0
     xres = _saving0(d) .- dep0 .- ret0
     xobs = _observed_saving(d, opts)
@@ -644,6 +648,8 @@ function _constrain_household!(M, bld)
         # the owner's income is left unbounded below, so a borrower's can fall below zero
         delete_lower_bound(MPSGE.get_variable(RA[Rg[r]]))
     end
+    # the income the propensity spends from, before the funds are saved apart
+    yinc = Vector{Any}(undef, R)
     for r in 1:R
         rr = Rg[r]
         isapprox(_saving0(d)[r], MPSGE.consumer_income(RA[rr]) - d.borrow0_r[r];
@@ -654,8 +660,9 @@ function _constrain_household!(M, bld)
         Kb = sum(PDH[htix[(i, r)]] * (d.gamma0[i, r] * gu[r]) for i in cells; init = 0)
         K = sum(PDH[htix[(i, r)]] * (d.gamma0[i, r] * gu[r]) * CSHK[rr] for i in cells; init = 0)
         cdom = MPSGE.get_variable(HH[rr]) - PFX * fsav(r) + K
-        yb = cdom + MPSGE.get_variable(RA[rr]) - PFX * d.borrow0_r[r] + PFX * YXN[rr] +
-             YXR[rr] * pcx(r) - dep[r] - ret[r] - zf[r]
+        yinc[r] = cdom + MPSGE.get_variable(RA[rr]) - PFX * d.borrow0_r[r] + PFX * YXN[rr] +
+                  YXR[rr] * pcx(r)
+        yb = yinc[r] - dep[r] - ret[r] - zf[r]
         sc(sr) = opts.investment !== :johansen ? sr :
             opts.johansen_scaling === :proportional ?
                 sr * MPSGE.get_variable(invv(rr)) : sr + MPSGE.get_variable(invv(rr))
@@ -672,7 +679,7 @@ function _constrain_household!(M, bld)
     end
     hh = (; starts, benpar, ben, prop, bb, b0, dep, ret, zf, dep0, ret0, xb = x0,
             x = copy(x0), kbar0, ykd0, pcx0, rent0, obs, fdep, dfund, invreg, sb = s, autb = aut,
-            zsh0, tw, ccr0, cck0)
+            zsh0, tw, ccr0, cck0, yinc, rent)
     return (; hh)
 end
 
@@ -769,7 +776,7 @@ function _check_anchor!(ctx, t)
     return
 end
 
-"Refuse the rule's options the propensity does not read, and an interest entry nothing reads."
+"Refuse household options that have no effect in this run."
 function _check_household(opts, dyn, d)
     check_option(dyn.interest_entry, :interest_entry)
     if dyn.interest_entry !== DynOptions().interest_entry
@@ -790,6 +797,15 @@ function _check_household(opts, dyn, d)
         all(r -> household_closure(dyn, r) === :frozen, d.regions) && refuse("interest_entry \
             places the interest in the rule's target, which closure = :frozen holds at base in \
             every region; drop it")
+    end
+    if opts.household === :rule && any(!=(CONSTRAINED_SHARE_DEFAULT), dyn.constrained_share)
+        dyn.consumption_clip === :share || refuse("constrained_share weights the households \
+            that consume their resources under consumption_clip = :share, and this run sets \
+            consumption_clip = :$(dyn.consumption_clip); set consumption_clip = :share, or \
+            drop it")
+        all(r -> household_closure(dyn, r) === :frozen, d.regions) && refuse("constrained_share \
+            weights the rule's target, which closure = :frozen holds at base in every region; \
+            drop it")
     end
     opts.household === :propensity || return
     bad = String[]
@@ -1026,7 +1042,9 @@ function _dyn_closure(dc)
             CCR === nothing || set_value!(CCR[Rg[ri]], hh.ccr0[ri] * ccf[ri])
         end
     end
-    return (; ftxa, yxs)
+    # the last accepted period's household income and funds, which a refusal reports
+    hhlast = Dict{String,NamedTuple}()
+    return (; ftxa, yxs, hhlast)
 end
 
 "The period's shock, tax rate, benefit and outside income, and the anticipated transfer."
@@ -1079,7 +1097,97 @@ function _pay_nfa!(ctx)
     return
 end
 
-"Refuse a solved period whose household, tax rate, anchor or investment scale left its domain."
+"Whether the carbon receipts go to a government whose realised deficit saves them."
+_carbon_saved(opts) = opts.carbon !== :none && opts.carbon_revenue === :government &&
+    deficit_closure_of(opts) === :realised
+
+"How the depreciation fund is held and the setting that scales it with capital, where one builds."
+function _fund_hint(mm)
+    dfund = mm.hh.dfund
+    (_at_replacement(dfund) && mm.opts.corporate_cfc === ModelOptions().corporate_cfc) ||
+        return ""
+    return "; depreciation_fund = :$dfund holds the depreciation fund at replacement cost \
+        whatever the capital earns, and depreciation_fund = :rental scales it with capital \
+        income"
+end
+
+"The refusal of a household with no income left, stated on the last accepted period."
+function _no_income(dc, t, ri, r)
+    o = dc.mm.opts
+    msg = "period $t: the consuming household of $r has no income left to spend"
+    last = get(dc.hhlast, r, nothing)
+    last === nothing && return msg
+    sig(x) = round(x; sigdigits = 4)
+    msg *= "; in period $(last.t), the last accepted, its income after direct tax was \
+        $(sig(last.yinc))" * (last.funds > 0 ? " against $(sig(last.funds)) in funds saved \
+        apart" : "")
+    # name a cause only where it accounts for the shortfall
+    last.dep > 0 && last.over && (msg *= _fund_hint(dc.mm))
+    if _carbon_saved(o) && last.carb > 0 && last.carb >= last.yinc - last.funds
+        # no rebate where the ETS clears on the receipts or covers household fuel
+        rebate = !(o.carbon === :ets && (o.ets_clearing === :auxiliary ||
+                                         o.carbon_hh && o.household_emissions === :fuel))
+        # the :balanced way resets deficit_closure, which may be an explicit :realised
+        ways = [(rebate ? ["carbon_revenue = :household"] : String[]);
+                "fiscal = :balanced with fiscal_instrument = :lump_sum and deficit_closure = \
+                 :auto"]
+        msg *= "; $r's carbon receipts ($(sig(last.carb))) go to the government, whose \
+            realised deficit saves them to fund investment rather than household income, and \
+            $(join(ways, " or ")) returns them to households"
+    end
+    return msg
+end
+
+"Warn once where a region's funds outrun its capital income; record what a refusal reports."
+function _hh_funds!(dc, t, ri, r)
+    (; mm, role) = dc
+    hh = mm.hh
+    dep, ret, zf = _solved_value.((hh.dep[ri], hh.ret[ri], hh.zf[ri]))
+    # the build's check at base, on the solved period
+    f = dep + ret + (mm.opts.residual_fund === :rental ? zf : 0.0)
+    k = value(hh.rent[ri])
+    over = !(k > 0 ? f < k : f <= 0)
+    role === :main && over && @warn("period $t: the funds $r saves apart \
+        ($(round(f; sigdigits = 4))) exceed its owned capital income \
+        ($(round(k; sigdigits = 4))), so its other income pays for them\
+        $(dep > 0 ? _fund_hint(mm) : "")", _id = (:funds_over_rent, r), maxlog = 1)
+    carb = _carbon_saved(mm.opts) ? dc.carbtax(sectors_in(mm.d, ri)) : 0.0
+    dc.hhlast[r] = (; t, yinc = value(hh.yinc[ri]), funds = dep + ret + zf, dep, rent = k,
+                      over, carb)
+    return
+end
+
+"Refuse an output tax the fiscal instrument drives to the whole sale."
+function _check_output_tax(dc, t)
+    (; mm, bal, tyeff, S) = dc
+    (bal && mm.opts.fiscal_instrument === :ty) || return
+    scale = mm.opts.fiscal_tax_form === :scale
+    for j in eachindex(S)
+        rate = tyeff(j)
+        rate >= 1 && error("period $t: the fiscal scale drives the effective output-tax rate \
+            of $(S[j]) to $(round(rate; sigdigits = 4)), so its producer keeps nothing of the \
+            sale; " * (scale ? "fiscal_tax_form = :additive or " : "") *
+            "fiscal_instrument = :lump_sum recycles the receipts without it")
+    end
+    return
+end
+
+"Warn where the run's accepted period inverts the scaled rates or outruns capital income."
+function _period_notes!(dc, t)
+    (; mm, bal, Rg, fscope, fisfac, prop, role) = dc
+    prop && foreach(ri -> _hh_funds!(dc, t, ri, Rg[ri]), eachindex(Rg))
+    inst = mm.opts.fiscal_instrument
+    (role === :main && bal && inst in (:ty, :tc) && mm.opts.fiscal_tax_form === :scale) ||
+        return
+    f = minimum(fisfac(r) for r in (fscope == :regional ? Rg : Rg[1:1]))
+    f < 0 && @warn("period $t: the fiscal scale on :$inst is $(round(f; sigdigits = 4)), so it \
+        reverses the sign of every benchmark rate it scales; fiscal_tax_form = :additive or \
+        fiscal_instrument = :lump_sum recycles without inverting them",
+        _id = :fiscal_scale_negative, maxlog = 1)
+    return
+end
+
+"Refuse a solved period whose household, tax rates, anchor or investment scale left its domain."
 function _check_period(dc, t)
     (; mm, M, Rg, prop, fis_itr, fscope) = dc
     for (ri, r) in enumerate(Rg)
@@ -1089,10 +1197,10 @@ function _check_period(dc, t)
             max(raw, raw * mm.d.bhi_r[ri] / mm.hh.b0[ri]) >= INCOME_TAX_CAP &&
                 error("period $t: the income tax drives the effective rate of $r to the cap \
                     of $INCOME_TAX_CAP")
-            value(M[:HH][r]) <= 0 && error("period $t: the consuming household of $r has no \
-                income left to spend")
+            value(M[:HH][r]) <= 0 && error(_no_income(dc, t, ri, r))
         end
     end
+    _check_output_tax(dc, t)
     anc = get(MPSGE.object_dict(M), :ANC, nothing)
     anc === nothing || value(anc) > 1e-9 || error("period $t: the price-anchor scale reached \
         $(value(anc)), so the lagged budgets carry no positive price level")
@@ -1125,6 +1233,22 @@ function _check_period(dc, t)
                     moves a saving rate of $r to $s1, outside [0, 1)")
             end
         end
+    end
+    _period_notes!(dc, t)
+    return
+end
+
+"The period's refusal, noting a price level `anchor = :off` leaves free."
+function _check_period_hinted(dc, t)
+    try
+        _check_period(dc, t)
+    catch e
+        (t > 1 && dc.adrift && e isa ErrorException && startswith(e.msg, "period $t: ")) ||
+            rethrow()
+        remedy = haskey(MPSGE.object_dict(dc.M), :ANC) ? "anchor = :require" :
+                 "price_anchor = :index with anchor = :require"
+        error(e.msg * "; the run sets anchor = :off, so the price level of the lagged budget \
+            rules is free to drift, and $remedy holds it")
     end
     return
 end

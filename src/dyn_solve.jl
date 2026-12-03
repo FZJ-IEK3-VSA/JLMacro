@@ -537,7 +537,9 @@ function _solve_period!(dc, pp)
     (; ps, t) = pp
     # nest cost starts follow the productivity reference prices
     mm.opts.productivity_form === :augmenting && _cost_starts!(M)
+    _drift_probe!(dc, t)
     st = _solve!(M, ps)
+    _drift_first!(dc, t, st)
     cont = st ∉ (LOCALLY_SOLVED, OPTIMAL) && t > 1 && dyn.solve_continuation === :parameters
     if cont
         st = _solve!(M, ps; nms = "no")

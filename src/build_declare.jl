@@ -476,11 +476,12 @@ end
 function _declare_auxiliaries!(M, bld)
     (; by_skill, BRG, SK, U0, ridx, u0, part, partk, PRG, pasel, opts, scalar_fsav, regional, NRG,
        ownsplit, corptax, kapf, d, Jr, Rg, own, ftx0, corpf, CTG, ca_target, R, CAPS,
-       fis_ty, fis_tc, fscope, ftxaux, TRG) = bld
+       fis_ty, fis_tc, fscope, ftxaux, TRG, urlb) = bld
     if by_skill
         @auxiliaries(M, begin
             URS[r = BRG, k = SK], (description = "Skill unemployment rate",
-                start = U0[ridx(r), findfirst(==(k), SK)], lower_bound = UR_FLOOR)
+                start = U0[ridx(r), findfirst(==(k), SK)],
+                lower_bound = urlb[ridx(r), findfirst(==(k), SK)])
         end)
         for r in BRG, k in SK
             set_upper_bound(URS[r, k], 1 - UR_FLOOR)
@@ -490,7 +491,7 @@ function _declare_auxiliaries!(M, bld)
             UR[r = BRG], (description = "Unemployment rate", start = u0(r))
         end)
         for r in BRG
-            set_lower_bound(UR[r], UR_FLOOR)
+            set_lower_bound(UR[r], urlb[ridx(r)])
             set_upper_bound(UR[r], 1 - UR_FLOOR)
         end
     end

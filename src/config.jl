@@ -3,23 +3,34 @@
 using PATHSolver
 import JSON
 
-# PATH licence; set your own via the PATH_LICENSE_STRING environment variable.
-const PATH_LICENSE = "XXXX"
+# PATH courtesy licence (any problem size, expires 2035-12-31); PATH_LICENSE_STRING overrides.
+const PATH_LICENSE = "XXXXX"
 set_path_license() = haskey(ENV, "PATH_LICENSE_STRING") ||
     PATHSolver.c_api_License_SetString(PATH_LICENSE)
 
 const SKILLS = ["low", "med", "high"]   # the fixture's tiers; the model runs on MacroData.skills
+# hh_gross_os is household B2A3G, mixed income (B3G) included
 const ACCOUNT_ITEMS = (:hh_gross_os, :hh_mixed_income, :hh_dist_received, :tot_gross_os,
                        :corp_gross_os, :corp_income_tax, :corp_dist_paid,
                        :corp_dist_received, :corp_gross_saving, :corp_cfc, :tot_cfc,
                        :hhnp_net_saving, :hhnp_cons, :hhnp_disp_income, :tot_comp)
 const TAX_SHED_AUTO = :accounts        # tax_shed = :auto where the accounts allow
 const UR_FLOOR = 1e-4                     # solver floor on UR, URS and ur0
+const FLOOR_BIND_ATOL = 1e-9              # how near its floor a rate counts as at it
+const FLOOR_RESTORE_RTOL = 1e-9           # how far the re-solve at the floors may move the solution
 const ETSP_START = 0.02                # permit-price start, off its zero bound
 const KTAX_START = 0.01                # capital-instrument start, off a zero benchmark rate
 const PATH_DEFAULT_TOLERANCE = 1e-6    # PATH's default
 const CAPITAL_WEDGE_FLOOR = -0.5       # half the net rental, a capital-income tax rate of -1
 const CONTINUATION_STEPS = (4, 16)
+const REFUSED_STATUS = "REFUSED"       # the status of a period whose solution a guard refuses
+const DRIFT_WARN_SHARE = 0.1           # a gap under this share of the run's largest is spillover
+const DRIFT_WARN_FLOOR = 1e-6          # a sector wage gap below this is solver noise
+const DRIFT_GROWTH_RTOL = 1e-9         # relative slack in the unslowed-growth test
+const DRIFT_STEP_RTOL = 1e-12          # a path step under this share of its value is rounding
+const DRIFT_GAIN_READINGS = 4          # consecutive readings of the drift's gain judged together
+const DRIFT_GAIN_TOL = 0.05            # how far above one their geometric mean must be
+const DRIFT_GAIN_SHARE = 0.25          # a gap under this share of its region's largest is spillover
 const EXTERNAL_RESIDUAL = "external"
 const FX_ENDOWMENT = 10
 
@@ -86,7 +97,6 @@ const PARAMETERS = load_parameters()
 
 # Elasticity defaults, broadcast to every element of the index set the option indexes on.
 const ESUB_LINEAR_DEFAULT = PARAMETERS.production.esub_linear
-# sourced centrals, elasticity_sources.py
 const ESUB_CES_DEFAULT = PARAMETERS.production.esub_ces
 const SIGMA_E_DEFAULT = PARAMETERS.production.sigma_e
 const SIGMA_M_DEFAULT = PARAMETERS.production.sigma_m

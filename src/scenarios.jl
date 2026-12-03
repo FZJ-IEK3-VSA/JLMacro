@@ -13,7 +13,7 @@ function write_results(dir, name, res; format = :arrow, frames = (:agg, :regiona
     end
 end
 
-"Write a `mc_bands`/`mc_effect` frame; `plotting/mcplots.py` reads the aggregate and regional ones."
+"Write a `mc_bands`/`mc_effect` frame: aggregate, regional or by skill."
 write_mc(dir, name, bands; format = :arrow, frame = :agg) =
     _write_frame(dir, frame === :regional ? "$(name)_mcreg" :
                       frame === :skill ? "$(name)_mcskill" : "$(name)_mc", bands, format)
@@ -43,8 +43,10 @@ function run_group(d::MacroData, opts::ModelOptions, scenarios;
     end
     if resultsdir !== nothing && layout == :combined
         for k in frames
+            # runs can differ in status columns
             df = reduce(vcat, [insertcols(getproperty(out[name], k), 1, :scenario => name)
-                               for (name, _) in scenarios])
+                               for (name, _) in scenarios];
+                        cols = k === :status ? :union : :setequal)
             _write_frame(resultsdir, String(k), df, format)
         end
     end
