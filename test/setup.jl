@@ -3,18 +3,52 @@ using Test
 const ROOT = dirname(@__DIR__)
 include(joinpath(ROOT, "src", "bootstrap.jl"))
 
-# The repo ships two fixtures; every other fixture name aliases onto one of them.
-const FIXTURE_ALIAS = Dict("tiny" => "example_small", "tiny2" => "example_small",
-    "single" => "example_small", "prod_tiny_ext" => "example_small",
-    "exio3_tiny_ext" => "example_big", "exio3_klems" => "example_big")
-datadir(name) = joinpath(ROOT, "data", get(FIXTURE_ALIAS, name, name))
-# only a shipped fixture counts as present; an aliased name reports absent so shape-specific blocks skip
-hasfixture(name) = !haskey(FIXTURE_ALIAS, name) && isfile(datadir(name) * ".arrow")
+include(joinpath(@__DIR__, "fixtures.jl"))
+datadir(name) = haskey(DERIVED_FIXTURES, name) ? derived(name) : joinpath(ROOT, "data", name)
 cons_shock(d; T = 4, kw...) = dynoff(n_periods = T,
     epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0,
     closure = Dict(d.regions[1] => :scarred); kw...)
 
 build(d, opts) = (mm = build_model(d, opts); set_silent(mm.m); mm)
+
+const LOG_LEVELS = Dict(:info => Test.Logging.Info, :warn => Test.Logging.Warn,
+                        :error => Test.Logging.Error)
+_log_pattern(p::Regex) = (Test.Logging.Warn, p)
+_log_pattern((l, p)::Tuple{Symbol,Regex}) = (LOG_LEVELS[l], p)
+
+function check_logs(logs, required...; allow = (), min_level = Test.Logging.Warn)
+    req, alw = _log_pattern.(collect(required)), _log_pattern.(collect(allow))
+    for (_, p) in [req; alw]
+        startswith(p.pattern, "^") || throw(ArgumentError("unanchored log pattern $p"))
+    end
+    recs = filter(r -> r.level >= min_level, logs)
+    hit((l, p), r) = r.level == l && occursin(p, string(r.message))
+    unmatched_records = [string(r.level, ": ", r.message) for r in recs
+                         if !any(q -> hit(q, r), [req; alw])]
+    unmatched_patterns = [p for (l, p) in req if !any(r -> hit((l, p), r), recs)]
+    @test isempty(unmatched_records)
+    @test isempty(unmatched_patterns)
+    return nothing
+end
+
+function test_warns(f, required...; allow = (), min_level = Test.Logging.Warn)
+    logs, v = Test.collect_test_logs(f; min_level)
+    check_logs(logs, required...; allow, min_level)
+    return v
+end
+
+# a run's notice that a region's funds outrun its owned capital income
+const FUNDS_NOTE = r"^period \d+: the funds \S+ saves apart \([-\d.e+]+\) exceed its owned capital income \([-\d.e+]+\), so its other income pays for them(; depreciation_fund = :\w+ holds the depreciation fund at replacement cost whatever the capital earns, and depreciation_fund = :rental scales it with capital income)?$"
+const AUTO_EMISSIONS = (r"^household_emissions = :auto: fuel is under half of the household's purchases",
+                        r"^household_emissions = :auto: this dataset carries no household CO2 by row")
+const LOAD_NOTES = (r"^fuel carbon exceeds measured CO2 in \d+ sectors, rescaled",
+                    r"^the consumer-tax take of RoW is scaled up from a partial base by ",
+                    r"^the consumption tax on household sales exceeds factor income in \d+ sector\(s\) at the column rates",
+                    r"^production income is below the consumption floor in ",
+                    r"^\d+ of \d+ sectors with intermediate inputs have no essential input")
+const ACCOUNT_NOTES = (LOAD_NOTES...,
+                       r"^profit_income = :accounts(_level)?: no usable sector accounts for RoW;")
+
 # the Muellbauer rule, for tests of its own mechanisms or of levels set under it
 ruleopts(; kw...) = ModelOptions(; household = :rule, kw...)
 # RoW purchases per region at the last solve

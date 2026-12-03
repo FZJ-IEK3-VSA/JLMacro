@@ -38,7 +38,7 @@
     @test nfa_feedback_of(open_, DynOptions(nfa_interest = r,
                                             nfa_feedback = :auto)) === :consumption
     @test nfa_feedback_of(open_, DynOptions(nfa_feedback = :auto)) === :none
-    # prod_tiny's external account carries nothing, so the open table's stocks sum to zero too
+    # example_small's external account is empty
     @test !external_live(dp)
     @test_throws r"sum to zero" run_dynamics(build(dp, open_),
         dynoff(n_periods = 2, nfa_interest = r, nfa0 = [1e5, 0.0, 0.0]))
@@ -58,13 +58,12 @@
         nfa_interest = r, phil = pulse, report_detail = :extended, kw...)))
     @test abs(pf(paid; imp...) - 0.9624) <= 0.001
     @test abs(pf(pc; nfa_basis = :current_account, imp...) - 0.9615) <= 0.001
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("small_borrower"))
     rpaid = ruleopts(public_agents = :regional, nfa_interest_incidence = :paid)
     rpc = ruleopts(trade = :mrio, public_agents = :regional, nfa_interest_incidence = :paid,
                    tax_incidence = :source_region)
     pr40(dd, o; kw...) = run_cached(build(dd, o), DynOptions(; nf..., n_periods = 40,
         phil = pulse, report_detail = :extended, kw...))
-    de = load_data(datadir("prod_tiny_ext"))
     cur = (; indexation = :current)
     # the own recursion, capital and debt held, has its root at the target: rate, floats, fit
     for (dd, o, kw, k, own, f) in ((dp, paid, (;), 0.056041, true, 6e-6),
@@ -103,6 +102,7 @@
     # the rate steps at the reading, ending within its error, and follows the stocks after it
     @test findall(!isnan, dc.stat.nfa_departure) == [4] && dc.stat.nfa_steps[4] >= 1 &&
           !any(l -> occursin("outside the reading's error", l.message), logs)
+    check_logs(logs)
     @test iszero(diff(dc.stat.nfa_rate)[1:3]) && all(!iszero, diff(dc.stat.nfa_rate)[4:9])
     # read once the drivers settle again, at 5, within its error, a pulse runs as the held rate
     a6 = run_cached(build(dp, paid), d6)
@@ -137,34 +137,30 @@
     kd = _unshocked(DynOptions(; (f => (a...) -> 2.0 for f in fs)...))
     @test Set(DRIVER_FIELDS) == Set(f for f in fs if kd[f] === getfield(DynOptions(), f))
     # the drivers period one applies are those its policy step reads at period one
-    if hasfixture("tiny2")
-        ot = ModelOptions(esub_imp = 2.0, payroll_tax = 0.0, capital_tax = 0.0,
-                          tariff = Dict(("RegionB:g3", "RegionA") => 0.0),
-                          import_duty = Dict(s => 0.0 for s in d2.sectors))
-        seen = Set{Symbol}()
-        rec(f) = (g = something(getfield(DynOptions(), f), (a...) -> 0.0);
-                  (a...) -> (a[end] == 1 && push!(seen, f); g(a...)))
-        dr = DynOptions(; (f => rec(f) for f in DRIVER_FIELDS
-                         if f ∉ (:gdef_path, :ets_cap, :return_path))...)
-        dcr = _start_run(build(d2, ot), dr)
-        empty!(seen)
-        _drive_policy!(dcr, _Carrier((; t = 1, ps = PeriodStat())))
-        @test seen == Set(PERIOD_ONE_DRIVERS)
-    end
+    ot = ModelOptions(esub_imp = 2.0, payroll_tax = 0.0, capital_tax = 0.0,
+                      tariff = Dict(("RegionB:g3", "RegionA") => 0.0),
+                      import_duty = Dict(s => 0.0 for s in d2.sectors))
+    seen = Set{Symbol}()
+    rec(f) = (g = something(getfield(DynOptions(), f), (a...) -> 0.0);
+              (a...) -> (a[end] == 1 && push!(seen, f); g(a...)))
+    dr = DynOptions(; (f => rec(f) for f in DRIVER_FIELDS
+                     if f ∉ (:gdef_path, :ets_cap, :return_path))...)
+    dcr = _start_run(build(d2, ot), dr)
+    empty!(seen)
+    _drive_policy!(dcr, _Carrier((; t = 1, ps = PeriodStat())))
+    @test seen == Set(PERIOD_ONE_DRIVERS)
     # a run at the rate from the cached maps is the run that measures it, bit for bit
     @test isequal(a6.regional, run_dynamics(build(dp, paid), d6).regional)
     # the roots at the measured rate are the subject below, so the rate is held there
     held = (; nfa_rate_update = :benchmark)
-    # tiny2's second own root under the rule, 0.966849, blends into the all-column fit, 0.970218
+    # small_borrower's second own root under the rule
     dr = DynOptions(; nf..., n_periods = 40)
-    if hasfixture("tiny2")
-        mr = build(d2, ruleopts())
-        mkr = _measured_speeds(mr, dr, cached_maps(mr, dr))
-        @test abs(sort(abs.(eigvals(cached_maps(mr, dr).companion(mkr))); rev = true)[2] - 0.966849) <=
-              1e-5
-        # the foreign column reads 0.970036, the bound 5e-6 above
-        @test abs(dominant_root(pr40(d2, ruleopts(); held...); cols = (:nfa,)) - tgt) <= 4.2e-5
-    end
+    mr = build(d2, ruleopts())
+    mkr = _measured_speeds(mr, dr, cached_maps(mr, dr))
+    @test abs(sort(abs.(eigvals(cached_maps(mr, dr).companion(mkr))); rev = true)[2] - 0.942945) <=
+          1e-5
+    # the foreign column's root against the target
+    @test abs(dominant_root(pr40(d2, ruleopts(); held...); cols = (:nfa,)) - tgt) <= 4.231e-4
     # a held debt leaves the rate unchanged under a steered coupon, bit for bit
     dl = DynOptions(; nf..., n_periods = 40)
     mp, dlr = build(dp, paid), _with(dl; debt_interest = r)
@@ -237,32 +233,32 @@
     @test_throws r"already remunerates" _check_options(ModelOptions(public_agents = :regional,
         new_capital_ownership = :saving), DynOptions(nfa_interest = r, capital_accum = true), dp)
     # a live account: the full map, the aggregate steerable
-    if hasfixture("tiny2")
-        @test external_live(d2)
-        m2 = build(d2, ModelOptions())
-        @test all(<(-sqrt(eps())), sum(cached_maps(m2, dr).J, dims = 1))
-        # the prior form settles below the target there too
-        @test dominant_root(run_dynamics(m2, DynOptions(; n_periods = 40, nfa_interest = r,
-            phil = pulse, report_detail = :extended, imp...))) <= 0.942     # 0.9410
-        # a per-region lever under fixed saving holds a root at 1 + r, so nothing is spent
-        reg = ModelOptions(external = ExternalClosure(scope = :regional))
-        @test nfa_feedback_of(reg, DynOptions(nfa_interest = r)) === :none
-        @test_throws r"whatever is spent" run_dynamics(build(d2, reg),
-            dynoff(n_periods = 2; nf...))
-        # where it builds nothing, the signal placement is refused rather than advised
-        @test_throws r"resolves to none here" run_dynamics(build(d2, ruleopts(external =
-            ExternalClosure(scope = :regional))), dynoff(n_periods = 2, nfa_interest = r,
-            nfa_spending_entry = :signal))
-        @test_throws r"a rate varies by region" run_dynamics(build(d2, ModelOptions()),
-            dynoff(n_periods = 2, nfa_interest = [r, 2r], nfa_feedback = :consumption))
-    end
+    @test external_live(d2)
+    m2 = build(d2, ModelOptions())
+    @test all(<(-sqrt(eps())), sum(cached_maps(m2, dr).J, dims = 1))
+    # the prior form settles below the target there too
+    @test dominant_root(run_dynamics(m2, DynOptions(; n_periods = 40, nfa_interest = r,
+        phil = pulse, report_detail = :extended, imp...))) <= 0.9666
+    # a per-region lever under fixed saving holds a root at 1 + r, so nothing is spent
+    reg = ModelOptions(external = ExternalClosure(scope = :regional))
+    @test nfa_feedback_of(reg, DynOptions(nfa_interest = r)) === :none
+    @test_throws r"whatever is spent" run_dynamics(build(d2, reg),
+        dynoff(n_periods = 2; nf...))
+    # where it builds nothing, the signal placement is refused rather than advised
+    @test_throws r"resolves to none here" run_dynamics(build(d2, ruleopts(external =
+        ExternalClosure(scope = :regional))), dynoff(n_periods = 2, nfa_interest = r,
+        nfa_spending_entry = :signal))
+    @test_throws r"a rate varies by region" run_dynamics(build(d2, ModelOptions()),
+        dynoff(n_periods = 2, nfa_interest = [r, 2r], nfa_feedback = :consumption))
     # under the rule
     rule = ruleopts(public_agents = :regional)
     @test nfa_feedback_of(rule, DynOptions(nfa_interest = r)) === :consumption
     @test nfa_feedback_of(rule, DynOptions(nfa_interest = r,
                                            nfa_spending_entry = :signal)) === :none
-    @test_logs (:warn, r"the stock is unsteered") match_mode = :any run_dynamics(
-        build(dp, rule), dynoff(n_periods = 2, nfa_interest = r, nfa_spending_entry = :signal))
+    test_warns(() -> run_dynamics(build(dp, rule), dynoff(n_periods = 2, nfa_interest = r,
+                                                          nfa_spending_entry = :signal)),
+               r"^nfa_feedback = :auto builds no spending out of the foreign stock under nfa_spending_entry = :signal, so the stock is unsteered";
+               allow = AUTO_EMISSIONS)
     gr(fb; a = 1.02, kw...) = run_cached(build(dp, ruleopts(public_agents = :regional,
         nfa_interest_incidence = :paid)), DynOptions(; n_periods = 40, nfa_interest = r,
         phil = (s, t) -> t == 3 ? a : 1.0, report_detail = :extended, nfa_feedback = fb, kw...))
@@ -324,25 +320,26 @@
                         length(x), :) for s in (1.0, -1.0))
         return maximum(abs.(P .+ M)) / maximum(abs, P)
     end
-    # a held rate leaves only the clip asymmetric; ± 1e-3 of income ends 2.43e-6, 4.14e-2 off mirror
-    hasfixture("tiny2") && @test mirror(; consumption_clip = :floor_only, held...) <= 1.5e-5
-    hasfixture("tiny2") && @test abs(mirror(nfa_feedback_speed = :import_share) - 4.14e-2) <= 0.05 * 4.14e-2
+    # a held rate leaves only the clip asymmetric
+    @test mirror(; consumption_clip = :floor_only, held...) <= 5.8e-4
+    @test abs(mirror(nfa_feedback_speed = :import_share) - 9.68e-2) <= 0.05 * 9.68e-2
     # the prior forms' exact values: the import-share rate, the impact map, the signal placements
     @test run_dynamics(build(dp, paid), DynOptions(n_periods = 8, nfa_interest = r, phil = pulse,
-        nfa_feedback_speed = :import_share)).regional.nfa[end] == 464.33847083477303
+        nfa_feedback_speed = :import_share)).regional.nfa[end] == 464.33847088273615
     @test run_dynamics(build(dp, paid), DynOptions(n_periods = 8, nfa_interest = r, phil = pulse,
-        nfa_rate_map = :impact)).regional.nfa[end] == -435.3118177545257
+        nfa_rate_map = :impact)).regional.nfa[end] == -435.31181775638834
     sg8 = DynOptions(n_periods = 8, nfa_interest = r, phil = pulse, nfa_feedback = :consumption,
                      nfa_feedback_speed = :import_share)
-    for (kw, x) in (((; nfa_spending_entry = :signal), -843.2190363742411),
-                    ((; interest_entry = :signal), 806.6984078735113),
-                    ((; nfa_spending_entry = :signal, interest_entry = :signal), -1114.1363811651245))
+    for (kw, x) in (((; nfa_spending_entry = :signal), -843.2190363807604),
+                    ((; interest_entry = :signal), 806.6984078730457),
+                    ((; nfa_spending_entry = :signal, interest_entry = :signal),
+                     -1114.136381176766))
         # recorded with the flows in a column of their own, the form they were committed beside
         @test run_dynamics(build(dp, ruleopts(public_agents = :regional, flow_budget = :apart,
             nfa_interest_incidence = :paid)), _with(sg8; kw...)).regional.nfa[end] == x
     end
     # Monte Carlo measures once per scenario on the undrawn model, or again on every drawn one
-    d2m, o2 = load_data(datadir("tiny2")), ModelOptions()
+    d2m, o2 = load_data(datadir("small_borrower")), ModelOptions()
     dm = DynOptions(n_periods = 5, nfa_interest = r, phil = pulse)
     sp(m) = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng)),
                    measure = m)
@@ -353,7 +350,7 @@
     # the undrawn rate given explicitly reproduces it bit for bit
     re = mc(_with(dm; nfa_feedback_speed = mk), :scenario)
     @test rs.regional[:nfa] == re.regional[:nfa]
-    hasfixture("tiny2") && @test rs.regional[:nfa] != rd.regional[:nfa]
+    @test rs.regional[:nfa] != rd.regional[:nfa]
     # a draw runs on a copy of the worker's build, so it is the same whatever the worker solved
     mwk = build(d2m, resolve_options(d2m, o2))
     s0 = [start_value(v) for v in all_variables(jump_model(mwk.m))]

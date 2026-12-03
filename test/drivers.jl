@@ -1,7 +1,7 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "montecarlo serial driver" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     dyn = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0)
     rspec = MCSpec(
         labour = rng -> real_wage_curve(beta = 0.05 + 0.15rand(rng)),
@@ -23,15 +23,16 @@
     c = sum(rand(MersenneTwister(hash((1, i)))) for i in 1:2) / 2
     half = MCSpec(labour = rng -> rand(rng) < c ? LabourClosure(alpha = 2.0) :
                                   real_wage_curve(beta = 0.1))
-    rf = @test_logs (:warn, r"1 of 2 draws") match_mode = :any run_montecarlo(d, ModelOptions(),
-        dyn, half, 2; seed = 1)
+    rf = @test_logs (:warn, r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: labour alpha") run_montecarlo(
+        d, ModelOptions(), dyn, half, 2; seed = 1)
     @test rf.n_failed == 1 && rf.n_ok + rf.n_truncated == 1
     # an error that is neither a refusal nor a failed draw is the code's, and stops the run
     @test_throws MethodError run_montecarlo(d, ModelOptions(), dyn,
         MCSpec(dyn = rng -> dynoff(n_periods = 3, phil = (s, t) -> t == 2 ? "x" : 1.0)), 1)
     # the recorded set follows run_dynamics, and both selectors are honoured
     @test issubset([:investment, :co2], keys(r1.draws))
-    @test issubset(["investment_mean", "exports_q95"], names(mc_bands(r1)))
+    @test issubset(["investment_mean", "exports_q95"],
+                   names(test_warns(() -> mc_bands(r1), r"^band undefined on a zero base: co2$")))
     @test names(mc_bands(r1; vars = [:gdp], probs = (0.1, 0.9))) ==
           ["period", "n", "gdp_mean", "gdp_q10", "gdp_q90"]
     @test mc_bands(r1).n == [4, 4, 4]
@@ -86,7 +87,7 @@
     @test _band_q(0.5, 0.2, 0.4, 0.9) == 0.4 && _band_q(0.25, 0.2, 0.4, 0.9) ≈ 0.3   # asymmetric
     @test _band_q(0.75, 0.2, 0.4, 0.9) ≈ 0.65
     @test_throws Refusal elasticity_bands(b; correlation = :nope)
-    mv = build(d, ModelOptions())
+    mv = build(d, ModelOptions(esub_ne = :ces))   # so ESUB_CES acts
     set_elasticity!(mv, :ESUB_CES, collect(1.0:length(d.sectors)))
     @test value(mv.m[:ESUB_CES][d.sectors[end]]) == length(d.sectors)
     @test_throws Refusal set_elasticity!(mv, :ESUB_CES, [1.0])
@@ -95,20 +96,21 @@
                   elasticity_multipliers = Dict{Symbol,Function}(:ESUB_X => rng -> 1.0))
     @test_throws Refusal run_montecarlo(d, ModelOptions(), dyn, both, 1; seed = 1)
     # the import pair's elasticity is a parameter, so a draw reaches it
-    if hasfixture("tiny")
-        shk = dynoff(n_periods = 2, pwm = (s, t) -> t >= 2 ? 1.05 : 1.0)
-        imx = MCSpec(elasticity_multipliers =
-                         Dict{Symbol,Function}(:ESUB_IMP => rng -> 0.5 + rand(rng)))
-        ri = run_montecarlo(d, ModelOptions(esub_imp = 2.0), shk, imx, 2; seed = 1)
-        @test ri.n_ok == 2 && any(ri.sectoral[ri.sectoral.period .== 2, :output_std] .> 0)
-    end
+    shk = dynoff(n_periods = 2, pwm = (s, t) -> t >= 2 ? 1.05 : 1.0)
+    imx = MCSpec(elasticity_multipliers =
+                     Dict{Symbol,Function}(:ESUB_IMP => rng -> 0.5 + rand(rng)))
+    ri = run_montecarlo(d, ModelOptions(esub_imp = 2.0), shk, imx, 2; seed = 1)
+    @test ri.n_ok == 2 && any(ri.sectoral[ri.sectoral.period .== 2, :output_std] .> 0)
 
     opts = ModelOptions(labour = real_wage_curve(beta = 0.1))
-    lw = rng -> LabourClosure(beta = 0.05 + 0.15rand(rng), sigma = 1, ur0 = 0.04 + 0.04rand(rng))
+    # the two draws' ur0 split at the midpoint of their second uniforms
+    cu = sum((r = MersenneTwister(hash((3, i))); rand(r); rand(r)) for i in 1:2) / 2
+    lw = rng -> LabourClosure(beta = 0.05 + 0.15rand(rng), sigma = 1,
+                              ur0 = rand(rng) < cu ? 0.04 : 0.07)
     ru = run_montecarlo(d, opts, dyn, MCSpec(labour = lw), 2; seed = 3)
     # driver must not mutate the caller's closure, though a drawn ur0 builds afresh
     @test opts.labour.beta == 0.1 && opts.labour.ur0 == UR0_DEFAULT
-    bu = [(r = MersenneTwister(hash((3, i))); (0.05 + 0.15rand(r), 0.04 + 0.04rand(r)))
+    bu = [(r = MersenneTwister(hash((3, i))); (0.05 + 0.15rand(r), rand(r) < cu ? 0.04 : 0.07))
           for i in 1:2]
     @test ru.n_ok == 2 && abs(bu[1][2] - bu[2][2]) > 0.005
     # each draw opens on its own ur0, and solves as a fresh build of its closure
@@ -121,7 +123,7 @@
 end
 
 @testset "run_scenarios serial (grouped multi-scenario)" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     shock = (r, t) -> t == 2 ? 0.2 : 0.0
     sc = [
         MCScenario(name = "base", opts = ruleopts(), dyn = dynoff(n_periods = 3), ndraws = 3),
@@ -149,7 +151,7 @@ end
 end
 
 @testset "draws pair across scenarios" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     spec = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng)))
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0,
                  closure = Dict(d.regions[1] => :scarred))
@@ -162,7 +164,7 @@ end
     @test all(isapprox(x, y; rtol = 1e-6)
               for (x, y) in zip(both["b"].draws[:consumption], alone["b"].draws[:consumption]))
     # and the drawn elasticity must bite, else the check above holds vacuously
-    hasfixture("tiny") && @test length(unique(round.(both["b"].draws[:consumption][:, 3], digits = 8))) == 3
+    @test length(unique(round.(both["b"].draws[:consumption][:, 3], digits = 8))) == 3
     eff = mc_effect(both["a"], both["b"])
     @test all(isnan(v) || abs(v) < 1e-6 for c in names(eff)[3:end] for v in eff[!, c])
     # the same pairing region by region, the region column apart
@@ -179,7 +181,7 @@ end
 # Opt-in: spins up worker processes. JLMACRO_TEST_DISTRIBUTED=1.
 if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
     @testset "montecarlo distributed matches serial" begin
-        d = load_data(datadir("tiny"))
+        d = load_data(datadir("small_one_region"))
         dyn = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0)
         spec = MCSpec(labour = rng -> real_wage_curve(beta = 0.05 + 0.15rand(rng)),
             elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + 1.5rand(rng)))
@@ -194,7 +196,7 @@ if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
     end
 
     @testset "run_scenarios distributed matches serial" begin
-        d = load_data(datadir("tiny"))
+        d = load_data(datadir("small_one_region"))
         lic = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE)
         shk = (r, t) -> t == 2 ? 0.2 : 0.0
         sc = [
@@ -219,7 +221,7 @@ if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
 end
 
 @testset "run_group + compare_to_baseline" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     out = run_group(d, ruleopts(),
         [("baseline", dynoff(n_periods = 4, agg_units = :level)),
          ("shock", cons_shock(d; agg_units = :level)),
@@ -238,7 +240,7 @@ end
 end
 
 @testset "run_group effect frames against a named reference" begin
-    d = load_data(datadir("tiny2"))
+    d = load_data(datadir("example_small"))
     R = length(d.regions)
     opts = ModelOptions(labour = real_wage_curve())
     shock = dynoff(n_periods = 4, agg_units = :level,
@@ -283,89 +285,123 @@ end
     @test_throws Refusal run_group(d, opts, [("x_effect", dynoff(n_periods = 2))])
 end
 
-if hasfixture("example_big")
-    @testset "the Armington band draws inside its bounds" begin
-        d = load_data(datadir("example_big"))
-        G = base_goods(d)
-        ea(m, s) = [value(m.m[s][g, r]) for g in G, r in d.regions]
-        opt(av) = ModelOptions(trade = :mrio, armington = :cell, armington_values = av)
-        for av in (:mean, :product)
-            mm = build(d, opt(av))
-            a0, d0 = ea(mm, :ESUB_ARM), ea(mm, :ESUB_ARM_DM)
-            lo, hi = av === :product ? (d.arm_sigma_m_lo, d.arm_sigma_m_hi) :
-                     (fill(ESUB_ARM_LO, size(a0)), fill(ESUB_ARM_HI, size(a0)))
-            for u in (0.0, 0.3, 0.8, 1.0)
-                _arm_band!(mm, u)
-                a = ea(mm, :ESUB_ARM)
-                @test a ≈ 2 .* ea(mm, :ESUB_ARM_DM) rtol = 1e-14
-                @test all(lo .* (1 - 1e-12) .<= a .<= hi .* (1 + 1e-12))
-                u == 0.0 && @test a ≈ lo rtol = 1e-12
-                u == 1.0 && @test a ≈ hi rtol = 1e-12
-            end
-            reset_model!(mm)
-            @test ea(mm, :ESUB_ARM) == a0 && ea(mm, :ESUB_ARM_DM) == d0
+@testset "run_group :combined unions the status columns the runs measure" begin
+    de = load_data(datadir("small_open"))
+    y = DynOptions(n_periods = 3, debt_feedback = :path)
+    scen = [("s", y), ("n", _with(y; debt_steer_offset = :none))]
+    mktempdir() do dir
+        out = run_group(de, ModelOptions(), scen; resultsdir = dir, frames = (:agg, :status),
+                        layout = :combined)
+        extra = ["steer_steps", "steer_gap", "steer_noise", "twin_status"]
+        @test setdiff(names(out["s"].status), names(out["n"].status)) == extra
+        st = DataFrame(Arrow.Table(joinpath(dir, "status.arrow")))
+        @test nrow(st) == 6 && names(st) == ["scenario"; names(out["s"].status)]
+        @test all(all(ismissing, st[st.scenario .== "n", c]) for c in extra)
+        @test isequal(st[st.scenario .== "s", extra], out["s"].status[!, extra])
+        @test nrow(DataFrame(Arrow.Table(joinpath(dir, "agg.arrow")))) == 6
+        for (format, rd) in ((:csv, f -> CSV.read(f, DataFrame)),
+                             (:arrow, f -> DataFrame(Arrow.Table(f))))
+            write_results(dir, "u", (status = st,); format, frames = (:status,))
+            u = rd(joinpath(dir, "u_status.$format"))
+            @test names(u) == names(st) && all(ismissing, Matrix(u[u.scenario .== "n", extra]))
         end
-        dyn = dynoff(n_periods = 2, phil = (s, t) -> t == 2 && startswith(s, "RegionA") ? 0.95 : 1.0)
-        mul = Dict{Symbol,Function}(:ESUB_ARM => rng -> 1.0)
-        lev = Dict{Symbol,Function}(:ESUB_ARM_DM => rng -> 2.0)
-        mc(o, s) = run_montecarlo(d, o, dyn, s, 1; seed = 2)
-        @test_throws r"which the spec also draws" mc(opt(:mean),
-            MCSpec(armington_band = :estimates, elasticity_multipliers = mul))
-        @test_throws r"which the spec also draws" mc(opt(:mean),
-            MCSpec(armington_band = :estimates, elasticities = lev))
-        @test_throws Refusal mc(opt(:mean), MCSpec(armington_band = :nope))
-        @test_throws r"builds no origin nest" mc(ModelOptions(trade = :mrio, armington = :none,
-            public_agents = :regional), MCSpec(armington_band = :estimates))
-        @test_throws r"builds no origin nest" resolve_options(d, ModelOptions(trade = :mrio,
-            armington = :none, armington_values = :product))
-        @test resolve_options(d, ModelOptions(trade = :mrio, armington = :none)).armington_values ===
-              :mean
-        @test_throws r"per-product values" mc(opt(:product), MCSpec(elasticities = lev))
-        @test_throws r"per-sector values" mc(ModelOptions(trade = :mrio, production = :klems,
-            klems_values = :sector), MCSpec(elasticities = Dict{Symbol,Function}(
-                :SIGMA_KLE => rng -> 0.5)))
+        @test isequal(DataFrame(Arrow.Table(joinpath(dir, "u_status.arrow"))), st)
     end
 end
 
-if hasfixture("exio3_tiny_ext")
-    @testset "the Armington band draws the externalised legs" begin
-        d = load_data(datadir("exio3_tiny_ext"))
-        n = length(d.sectors)
-        o = ModelOptions(public_agents = :regional, esub_x = 2.5,
-                         esub_imp = [isodd(j) ? 1.5 : 0.0 for j in 1:n])
-        mi = mi_sectors(d, o)
-        @test any(mi) && !all(mi) && resolve_options(d, o).armington_values === :product
-        legs = u -> (esub_imp = fill(_band_q(u, 0.5, 1.5, 4.0), n),
-                     esub_x = _band_q(u, 1.0, 2.5, 6.0))
-        mm = build(d, o)
-        imp(m) = [value(m.m[:ESUB_IMP][s]) for s in d.sectors[mi]]
-        i0, x0 = imp(mm), value(mm.m[:ESUB_X])
-        for u in (0.0, 0.5, 1.0)
-            _arm_band!(mm, u, legs)
-            @test imp(mm) ≈ legs(u).esub_imp[mi] && value(mm.m[:ESUB_X]) ≈ legs(u).esub_x
-            u == 0.5 && @test imp(mm) ≈ i0 && value(mm.m[:ESUB_X]) ≈ x0
+@testset "the Armington band draws inside its bounds" begin
+    d = load_data(datadir("example_big"))
+    G = base_goods(d)
+    ea(m, s) = [value(m.m[s][g, r]) for g in G, r in d.regions]
+    opt(av) = ModelOptions(trade = :mrio, armington = :cell, armington_values = av)
+    for av in (:mean, :product)
+        mm = build(d, opt(av))
+        a0, d0 = ea(mm, :ESUB_ARM), ea(mm, :ESUB_ARM_DM)
+        lo, hi = av === :product ? (d.arm_sigma_m_lo, d.arm_sigma_m_hi) :
+                 (fill(ESUB_ARM_LO, size(a0)), fill(ESUB_ARM_HI, size(a0)))
+        for u in (0.0, 0.3, 0.8, 1.0)
+            _arm_band!(mm, u)
+            a = ea(mm, :ESUB_ARM)
+            @test a ≈ 2 .* ea(mm, :ESUB_ARM_DM) rtol = 1e-14
+            @test all(lo .* (1 - 1e-12) .<= a .<= hi .* (1 + 1e-12))
+            u == 0.0 && @test a ≈ lo rtol = 1e-12
+            u == 1.0 && @test a ≈ hi rtol = 1e-12
         end
-        dyn = dynoff(n_periods = 2, phil = (s, t) -> t == 2 && startswith(s, "RegionA") ? 0.95 : 1.0)
-        mc(s) = run_montecarlo(d, o, dyn, s, 1; seed = 2)
-        @test_throws r"armington_band = :none draws none" mc(MCSpec(armington_legs = legs))
-        lx = Dict{Symbol,Function}(:ESUB_X => rng -> 2.0, :ESUB_IMP => rng -> 1.0)
-        @test_throws r"which the spec also draws" mc(MCSpec(armington_band = :estimates,
-            armington_legs = legs, elasticities = lx))
-        sc(nm; kw...) = MCScenario(name = nm, opts = o, dyn = dyn, ndraws = 3,
-                                   spec = MCSpec(; armington_band = :estimates, kw...))
-        res = run_scenarios(d, [sc("band"), sc("central"; armington_legs = u -> legs(0.5)),
-                                sc("legs"; armington_legs = legs)]; seed = 2)
-        r0 = res["band"]
-        @test r0.n_ok == 3
-        @test length(unique(round.(r0.draws[:exports][:, 2], digits = 10))) == 3
-        # the legs at the band's centre are the build's, and elsewhere they bite
-        @test res["central"].draws[:gdp] ≈ r0.draws[:gdp] rtol = 1e-9
-        @test !isapprox(res["legs"].draws[:exports][:, 2], r0.draws[:exports][:, 2]; rtol = 1e-6)
+        reset_model!(mm)
+        @test ea(mm, :ESUB_ARM) == a0 && ea(mm, :ESUB_ARM_DM) == d0
     end
+    dyn = dynoff(n_periods = 2, phil = (s, t) -> t == 2 && startswith(s, "RegionA") ? 0.95 : 1.0)
+    mul = Dict{Symbol,Function}(:ESUB_ARM => rng -> 1.0)
+    lev = Dict{Symbol,Function}(:ESUB_ARM_DM => rng -> 2.0)
+    mc(o, s) = run_montecarlo(d, o, dyn, s, 1; seed = 2)
+    @test_throws r"which the spec also draws" mc(opt(:mean),
+        MCSpec(armington_band = :estimates, elasticity_multipliers = mul))
+    @test_throws r"which the spec also draws" mc(opt(:mean),
+        MCSpec(armington_band = :estimates, elasticities = lev))
+    @test_throws Refusal mc(opt(:mean), MCSpec(armington_band = :nope))
+    @test_throws r"builds no origin nest" mc(ModelOptions(trade = :mrio, armington = :none,
+        public_agents = :regional), MCSpec(armington_band = :estimates))
+    @test_throws r"builds no origin nest" resolve_options(d, ModelOptions(trade = :mrio,
+        armington = :none, armington_values = :product))
+    @test resolve_options(d, ModelOptions(trade = :mrio, armington = :none)).armington_values ===
+          :mean
+    @test_throws r"per-product values" mc(opt(:product), MCSpec(elasticities = lev))
+    @test_throws r"per-sector values" mc(ModelOptions(trade = :mrio, production = :klems,
+        klems_values = :sector), MCSpec(elasticities = Dict{Symbol,Function}(
+            :SIGMA_KLE => rng -> 0.5)))
+    # a level draw on a nest the build leaves out is named, not refused
+    rh = @test_logs (:warn, r"^scenario \"scenario\" draws SIGMA_HM, whose nests its options do not build") mc(
+        ModelOptions(trade = :mrio, production = :klems, klems_values = :sector),
+        MCSpec(elasticities = Dict{Symbol,Function}(:SIGMA_HM => rng -> 0.5)))
+    @test rh.n_ok == 1
+    # a draw is checked whether or not its nest is built
+    @test_throws r"needs length" mc(ModelOptions(trade = :mrio), MCSpec(elasticities =
+        Dict{Symbol,Function}(:SIGMA_L => rng -> [1.0, 2.0])))
+    @test_throws r"multiplier needs a number" mc(ModelOptions(trade = :mrio), MCSpec(
+        elasticity_multipliers = Dict{Symbol,Function}(:SIGMA_L => rng -> [1.0])))
+    @test_throws r"multiplier needs a number" mc(ModelOptions(trade = :mrio, skills = true),
+        MCSpec(elasticity_multipliers = Dict{Symbol,Function}(:SIGMA_L => rng -> [1.0])))
+    @test_throws MethodError mc(ModelOptions(trade = :mrio), MCSpec(elasticities =
+        Dict{Symbol,Function}(:SIGMA_L => rng -> "x")))
+end
+
+@testset "the Armington band draws the externalised legs" begin
+    d = load_data(datadir("big_open"))
+    n = length(d.sectors)
+    o = ModelOptions(public_agents = :regional, esub_x = 2.5,
+                     esub_imp = [isodd(j) ? 1.5 : 0.0 for j in 1:n])
+    mi = mi_sectors(d, o)
+    @test any(mi) && !all(mi) && resolve_options(d, o).armington_values === :product
+    legs = u -> (esub_imp = fill(_band_q(u, 0.5, 1.5, 4.0), n),
+                 esub_x = _band_q(u, 1.0, 2.5, 6.0))
+    mm = build(d, o)
+    imp(m) = [value(m.m[:ESUB_IMP][s]) for s in d.sectors[mi]]
+    i0, x0 = imp(mm), value(mm.m[:ESUB_X])
+    for u in (0.0, 0.5, 1.0)
+        _arm_band!(mm, u, legs)
+        @test imp(mm) ≈ legs(u).esub_imp[mi] && value(mm.m[:ESUB_X]) ≈ legs(u).esub_x
+        u == 0.5 && @test imp(mm) ≈ i0 && value(mm.m[:ESUB_X]) ≈ x0
+    end
+    dyn = dynoff(n_periods = 2, phil = (s, t) -> t == 2 && startswith(s, "RegionA") ? 0.95 : 1.0)
+    mc(s) = run_montecarlo(d, o, dyn, s, 1; seed = 2)
+    @test_throws r"armington_band = :none draws none" mc(MCSpec(armington_legs = legs))
+    lx = Dict{Symbol,Function}(:ESUB_X => rng -> 2.0, :ESUB_IMP => rng -> 1.0)
+    @test_throws r"which the spec also draws" mc(MCSpec(armington_band = :estimates,
+        armington_legs = legs, elasticities = lx))
+    sc(nm; kw...) = MCScenario(name = nm, opts = o, dyn = dyn, ndraws = 3,
+                               spec = MCSpec(; armington_band = :estimates, kw...))
+    res = run_scenarios(d, [sc("band"), sc("central"; armington_legs = u -> legs(0.5)),
+                            sc("legs"; armington_legs = legs)]; seed = 2)
+    r0 = res["band"]
+    @test r0.n_ok == 3
+    @test length(unique(round.(r0.draws[:exports][:, 2], digits = 10))) == 3
+    # the legs at the band's centre are the build's, and elsewhere they bite
+    @test res["central"].draws[:gdp] ≈ r0.draws[:gdp] rtol = 1e-9
+    @test !isapprox(res["legs"].draws[:exports][:, 2], r0.draws[:exports][:, 2]; rtol = 1e-6)
 end
 
 @testset "a measurement refused in every draw is the specification's refusal" begin
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("small_borrower"))
     o = ModelOptions()
     dyx = DynOptions(n_periods = 4, nfa_interest = 0.02, nfa_target_speed = 0.9)
     base = DynOptions(n_periods = 4, nfa_interest = 0.02, nfa_feedback_speed = 0.05)
@@ -376,8 +412,8 @@ end
     @test sprint(showerror, Refusal("x")) == sprint(showerror, ErrorException("x"))
     # one draw refused and one solved, split at the midpoint of the draws' first uniforms
     c = sum(rand(MersenneTwister(hash((0, i)))) for i in 1:2) / 2
-    res = @test_logs (:warn, r"1 of 2 draws") match_mode = :any run_montecarlo(d2, o, base,
-        MCSpec(dyn = rng -> rand(rng) < c ? dyx : base), 2)
+    res = test_warns(() -> run_montecarlo(d2, o, base, MCSpec(dyn = rng -> rand(rng) < c ? dyx : base), 2),
+                     r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: "; allow = AUTO_EMISSIONS)
     @test res.n_failed == 1 && res.n_ok == 1
     # measured on each drawn model, a refusal in every draw is likewise the specification's
     @test_throws r"every draw of scenario scenario" run_montecarlo(d2, o, dyx,
@@ -407,7 +443,7 @@ end
             st = (; consumption_clip = clip, nfa0 = sg .* v, debt0 = sg .* v)
             cb, _, T = target(; st...)
             @test T == 2
-            # creditor and debtor consume κ′y under every clip; 2.7e-9 off at most against 2.8e3
+            # creditor and debtor consume κ′y under every clip
             y = r .* sg .* v .* (1 .+ 1 ./ p1)
             @test all(isapprox.(cb[ends] .- c0[ends], kap[ends] .* y[ends]; rtol = 1e-10))
             clip === :capacity || continue

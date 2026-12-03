@@ -20,9 +20,10 @@ const COUNTS = r"^(\S+): (\d+) of (\d+) passed in (\d+) s$"m
 if length(selected) == 1 && !grouped
     f = only(selected)
     include(joinpath(@__DIR__, "setup.jl"))
+    include(joinpath(@__DIR__, "known_logs.jl"))
     try
         ts = @testset verbose = true "$f" begin
-            include(joinpath(@__DIR__, "$f.jl"))
+            check_file_logs(() -> include(joinpath(@__DIR__, "$f.jl")), f)
         end
         c = Test.get_test_counts(ts)
         n = c.passes + c.cumulative_passes
@@ -35,10 +36,11 @@ if length(selected) == 1 && !grouped
 elseif grouped
     let t = time(), bad = false
         include(joinpath(@__DIR__, "setup.jl"))
+        include(joinpath(@__DIR__, "known_logs.jl"))
         for f in selected
             n, m = try
                 ts = @testset verbose = true "$f" begin
-                    include(joinpath(@__DIR__, "$f.jl"))
+                    check_file_logs(() -> include(joinpath(@__DIR__, "$f.jl")), f)
                 end
                 c = Test.get_test_counts(ts)
                 k = c.passes + c.cumulative_passes

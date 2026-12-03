@@ -176,7 +176,6 @@ end
     nets!(acc, N) = N isa MPSGE.Netput ? push!(acc, N) :
         N isa MPSGE.Node ? (foreach(c -> nets!(acc, c), N.children); acc) : acc
     for (fx, o) in (("example_small", ModelOptions()), ("example_big", ModelOptions(trade = :mrio)))
-        hasfixture(fx) || continue
         mm = build(load_data(datadir(fx)), o)
         run_dynamics(mm, dynoff(n_periods = 2, phil = (s, t) -> t == 2 ? 0.98 : 1.0))
         N, P = MPSGE.Node[], MPSGE.Netput[]
@@ -190,7 +189,9 @@ end
         @test all(value(_resval, e) === _nl_eval(_resval, e) for e in cost)
         dem = [compensated_demand(n; depth = 0) for n in P]
         @test all(value(e) === _value(e) for e in dem)
-        cfv = [n.cost_function_virtual for n in N]
+        cfv = [[n.cost_function_virtual for n in N];
+               [n.quantity_virtual for n in N
+                if hasproperty(n, :quantity_virtual) && n.quantity_virtual !== nothing]]
         _cost_starts!(mm.m)
         a = start_value.(cfv)
         foreach(v -> set_start_value(v, 0.0), cfv)

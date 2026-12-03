@@ -1,9 +1,14 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
+const NO_CORP_CFC = r"^the accounts carry no usable corporate capital consumption for RegionB, RegionA, RegionC,"
+const CORP_NOTES = (r"^corporate_account = :accounts: no corporate surplus for RoW;",
+                    r"^corporate_account = :accounts: a corporate item is missing for RegionC;")
+
 @testset "the propensity replicates and holds a stationary baseline ($name)" for (name, les,
-        opts, ropts) in (("tiny", false, ModelOptions(), ruleopts()),
-                         ("tiny2", false, ModelOptions(skills = true), ruleopts(skills = true)),
-                         ("tiny", true, ModelOptions(les = true), ruleopts(les = true)))
+        opts, ropts) in (("small_one_region", false, ModelOptions(), ruleopts()),
+                         ("example_small", false, ModelOptions(skills = true),
+                          ruleopts(skills = true)),
+                         ("example_small", true, ModelOptions(les = true), ruleopts(les = true)))
     d = load_data(datadir(name); les = les)
     res = run_dynamics(build(d, opts), dynoff(n_periods = 3))
     @test all(isapprox.(res.sectoral.output, 1.0; atol = 1e-6))
@@ -22,8 +27,9 @@
 end
 
 @testset "consumption is the propensity's share of disposable income, in the period" begin
-    d = load_data(datadir("tiny"))
-    mm = build(d, ModelOptions())
+    d = load_data(datadir("example_small"))
+    # the identities below carry no depreciation fund
+    mm = build(d, ModelOptions(depreciation_fund = :none))
     r = d.regions[1]
     res = run_dynamics(mm, dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0,
                                   phil = (s, t) -> t == 2 ? 1.03 : 1.0))
@@ -33,12 +39,14 @@ end
           value(M[:FTX][r]) - value(M[:TRF][r])
     @test sav ≈ value(M[:RA][r]) - d.borrow0_r[1] rtol = 1e-8
     s = value(M[:SPROP][r])
-    hasfixture("tiny") && @test value(M[:CBUD][r]) ≈ (1 - 0.1) * (1 - s) * (value(M[:CBUD][r]) + sav) rtol = 1e-8
-    hasfixture("tiny") && @test res.regional.savings[2] * consumer_price(mm, r) ≈ sav rtol = 1e-8
+    @test value(M[:CBUD][r]) ≈
+        (1 - 0.1) * (1 - s) * (value(M[:CBUD][r]) + sav) rtol = 1e-8
+    s2 = res.regional[(res.regional.region .== r) .& (res.regional.period .== 2), :savings][1]
+    @test s2 * consumer_price(mm, r) ≈ sav rtol = 1e-8
 end
 
-hasfixture("prod_tiny_ext") && @testset "a foreign shock reaches consumption in the period it lands" begin
-    d = load_data(datadir("prod_tiny_ext"))
+@testset "a foreign shock reaches consumption in the period it lands" begin
+    d = load_data(datadir("small_open"))
     shk = dynoff(n_periods = 2, export_demand = (r, t) -> (r == d.regions[1] && t == 2) ?
                                                           0.8 : 1.0)
     cb(o) = (mm = build(d, o); run_dynamics(mm, shk);
@@ -49,7 +57,7 @@ hasfixture("prod_tiny_ext") && @testset "a foreign shock reaches consumption in 
 end
 
 @testset "the direct tax falls on current income, the benchmark take unchanged" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     mm = build(d, ModelOptions(income_tax = 0.2))
     r = d.regions[1]
     run_dynamics(mm, dynoff(n_periods = 1))
@@ -61,10 +69,11 @@ end
     @test value(mm.m[:FTX][r]) ≈ 0.2 * d.bhi_r[1] / mm.hh.b0[1] * base rtol = 1e-8
 end
 
-hasfixture("tiny2") && @testset "a borrower's owner income runs negative and the balance holds" begin
-    d = load_data(datadir("tiny2"))
+@testset "a borrower's owner income runs negative and the balance holds" begin
+    d = load_data(datadir("small_borrower"))
     @test d.borrow0_r[1] > 0
-    mm = build(d, ModelOptions())
+    # the balance below carries no depreciation fund
+    mm = build(d, ModelOptions(depreciation_fund = :none))
     res = run_dynamics(mm, dynoff(n_periods = 3, nfa0 = [1e5, 0.0], nfa_interest = 0.02))
     @test nrow(res.agg) == 3
     # the opening stock alone moves the state, so the rate is read again at 2
@@ -78,12 +87,12 @@ hasfixture("tiny2") && @testset "a borrower's owner income runs negative and the
 end
 
 @testset "the propensity under the foreign-saving levers and the anchors" begin
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("small_borrower"))
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.1 : 0.0)
     rp = run_dynamics(build(d2, ModelOptions(external = fixed_foreign_savings(scope = :regional))),
                       shk)
     @test nrow(rp.agg) == 3
-    dx = load_data(datadir("prod_tiny_ext"))
+    dx = load_data(datadir("small_open"))
     mt = build(dx, ModelOptions(public_agents = :regional,
                                 external = ExternalClosure(scope = :regional, target = :benchmark)))
     rt = run_dynamics(mt, dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0))
@@ -98,8 +107,10 @@ end
     rk = run_dynamics(mk, dynoff(n_periods = 3, investment_closure = :keynesian))
     @test all(isapprox.(rk.agg.investment, rk.agg.investment[1]; rtol = 1e-6))
     # the consumer-price repricing the rule's guard names is absent under the propensity
-    mtc = build(dp, ModelOptions(trade = :mrio, public_agents = :regional,
-                                 fiscal = :balanced, fiscal_instrument = :tc))
+    mtc = test_warns(() -> build(dp, ModelOptions(trade = :mrio, public_agents = :regional,
+                                                  fiscal = :balanced, fiscal_instrument = :tc)),
+                     r"^a per-region tc instrument raises receipts that :national_pool splits";
+                     allow = AUTO_EMISSIONS)
     rtc = run_dynamics(mtc, dynoff(n_periods = 3, indexation = :current,
                                    epsilon = (r, t) -> t >= 2 ? 0.05 : 0.0))
     @test maximum(rtc.status.budget_resid[2:end]) < 1e-6
@@ -108,7 +119,7 @@ end
 
 @testset "reset_model! reproduces a fresh build under the propensity ($les)" for les in
         (false, true)
-    d = load_data(datadir("tiny"); les = les)
+    d = load_data(datadir("example_small"); les = les)
     dyn = dynoff(n_periods = 4, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0)
     reused = build(d, ModelOptions(les = les))
     run_dynamics(reused, dynoff(n_periods = 4))
@@ -120,7 +131,7 @@ end
 end
 
 @testset "the rule's options are refused under the propensity" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     mm = build(d, ModelOptions())
     r1 = d.regions[1]
     for kw in ((closure = :scarred,), (closure = Dict(r1 => :frozen),), (rho1 = 0.3,),
@@ -143,32 +154,46 @@ end
     @test_throws r"les = false" build(d, ModelOptions(les_saving = :supernumerary))
     @test_throws r"reads the saving propensity" build(d,
         ModelOptions(welfare = :saving, household = :rule))
-    @test_throws r"does not read" build(load_data(datadir("tiny2");
+    @test_throws r"does not read" build(load_data(datadir("example_small");
         savings_rate_by_skill = [0.05, 0.1, 0.2]), ModelOptions(skills = true))
-    dn = load_data(datadir("tiny"); c_other_coef = 0.2)
+    dn = load_data(datadir("example_small"); c_other_coef = 0.2)
     @test_throws r"c_other_coef" build(dn, ModelOptions(household = :propensity))
     rn = run_dynamics(build(dn, ruleopts()), dynoff(n_periods = 2))
     @test all(isapprox.(rn.sectoral.output, 1.0; atol = 1e-6))
     de = load_data(datadir("example_big"))
     @test_throws r"already holds it" build(de, ModelOptions(trade = :mrio,
         corporate_account = :accounts, corporate_saving = :pool))
-    for o in (ruleopts(propensity_source = :accounts), ruleopts(depreciation_fund = :rental),
-              ruleopts(propensity_form = :affine), ruleopts(marginal_saving_rate = 0.2))
+    for o in (ruleopts(propensity_source = :accounts),
+              ruleopts(depreciation_fund = :rental),
+              ruleopts(propensity_form = :affine),
+              ruleopts(marginal_saving_rate = 0.2))
         @test_throws r"reads the saving propensity" build(d, o)
     end
     @test depreciation_fund_of(ruleopts(), load_data(datadir("example_small"))) === :none
 end
 
+@testset "constrained_share is refused where the rule does not read it" begin
+    d = load_data(datadir("example_small"))
+    mm = build(d, ruleopts())
+    for clip in (:capacity, :floor_only)
+        @test_throws r"constrained_share .* consumption_clip = :share" run_dynamics(mm,
+            dynoff(n_periods = 2, consumption_clip = clip, constrained_share = 0.2))
+    end
+    @test_throws r"closure = :frozen" run_dynamics(mm, dynoff(n_periods = 2,
+        consumption_clip = :share, constrained_share = 0.2, closure = :frozen))
+    @test nrow(run_dynamics(mm, dynoff(n_periods = 2, consumption_clip = :share,
+        constrained_share = 0.2, closure = Dict(d.regions[1] => :frozen))).agg) == 2
+end
+
 @testset "the saving options are refused where they read nothing" begin
-    d = load_data(datadir("tiny"))
-    d2 = load_data(datadir("tiny2"))
+    d = load_data(datadir("example_small"))
     de = load_data(datadir("example_big"))
     @test_throws r"sector-account items" build(d, ModelOptions(propensity_source = :accounts))
     @test_throws r"needs marginal_saving_rate" build(d, ModelOptions(propensity_form = :affine))
     @test_throws r"under propensity_form = :affine" build(d,
         ModelOptions(marginal_saving_rate = 0.2))
-    hasfixture("tiny2") && @test_throws r"needs length 2" build(d2, ModelOptions(propensity_form = :affine,
-                                                          marginal_saving_rate = [0.1]))
+    @test_throws r"needs length 3" build(d, ModelOptions(propensity_form = :affine,
+                                                         marginal_saving_rate = [0.1]))
     @test_throws r"must lie in \[0, 1\)" build(d, ModelOptions(propensity_form = :affine,
                                                                marginal_saving_rate = 1.0))
     @test_throws r"calibrates the average rate" build(de, ModelOptions(
@@ -177,9 +202,9 @@ end
         propensity_form = :affine, marginal_saving_rate = 0.2, welfare = :saving))
     @test_throws r"autonomous spending is negative" build(d, ModelOptions(
         propensity_form = :affine, marginal_saving_rate = 0.0))
-    @test_throws r"needs size" build(d2, ModelOptions(skills = true,
-        saving_by_source = :by_skill, skill_saving_rates = [0.0 0.1 0.2]))
-    @test_throws r"must lie in \[0, 1\)" build(d2, ModelOptions(skills = true,
+    @test_throws r"needs size" build(d, ModelOptions(skills = true,
+        saving_by_source = :by_skill, skill_saving_rates = [0.0 0.1 0.2; 0.1 0.1 0.1]))
+    @test_throws r"must lie in \[0, 1\)" build(d, ModelOptions(skills = true,
         saving_by_source = :by_skill, skill_saving_rates = [-0.1, 0.1, 0.2]))
     @test_throws Refusal build(d, ModelOptions(propensity_form = :nope))
     @test_throws Refusal build(d, ModelOptions(propensity_source = :nope))
@@ -188,9 +213,9 @@ end
 
 @testset "the depreciation fund resolves on the table and splits with the enterprise fund" begin
     de = load_data(datadir("example_big"))
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     @test build(de, ModelOptions(trade = :mrio)).hh.dfund === :benchmark
-    hasfixture("tiny") && @test (@test_logs min_level = Test.Logging.Warn build(d, ModelOptions())).hh.dfund === :none
+    @test (@test_logs min_level = Test.Logging.Warn build(d, ModelOptions())).hh.dfund === :none
     o = (trade = :mrio, corporate_account = :accounts)
     mo = build(de, ModelOptions(; o..., depreciation_fund = :replacement))
     me = build(de, ModelOptions(; o..., corporate_saving = :enterprise, corporate_cfc = :retention,
@@ -217,12 +242,12 @@ end
     dn = load_data(fixture_with("example_big",
         md -> foreach(r -> delete!(md, "corp_cfc_$r"), de.regions)))
     of = ModelOptions(; o..., corporate_saving = :enterprise, corporate_cfc = :retention)
-    mf = @test_logs (:warn, r"capital consumption for RegionB, RegionA, RegionC") match_mode = :any build(dn, of)
+    mf = test_warns(() -> build(dn, of), NO_CORP_CFC; allow = CORP_NOTES)
     @test mf.hh.fdep ≈ 1 .- corporate_rates(mf.d, mf.opts).kappa rtol = 1e-12
 end
 
-hasfixture("tiny2") && @testset "a borrower's propensity is affine and spends at most its income" begin
-    d2 = load_data(datadir("tiny2"))
+@testset "a borrower's propensity is affine and spends at most its income" begin
+    d2 = load_data(datadir("small_borrower"))
     RA = d2.regions[1]
     ma = build(d2, ModelOptions())
     @test value(ma.m[:SPROP][RA]) == 0.0 && value(ma.m[:AUT][RA]) > 0
@@ -232,23 +257,24 @@ hasfixture("tiny2") && @testset "a borrower's propensity is affine and spends at
     res = run_dynamics(mx, dynoff(n_periods = 2))
     @test all(isapprox.(res.sectoral.output, 1.0; atol = 1e-6))
     # the average form reproduces the borrower's negative rate and warns of it
-    mv = @test_logs (:warn, r"whole unit") match_mode = :any build(d2,
-        ModelOptions(propensity_form = :average))
+    mv = test_warns(() -> build(d2, ModelOptions(propensity_form = :average)),
+                    r"^the propensity spends more than a whole unit of disposable income at the margin in RegionA$";
+                    allow = AUTO_EMISSIONS)
     @test value(mv.m[:SPROP][RA]) < 0
 end
 
 @testset "the income-tax instrument is solved in the period" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     o(; kw...) = ModelOptions(; income_tax = 0.2, fiscal = :balanced,
                               fiscal_instrument = :income_tax, kw...)
     cut = dynoff(n_periods = 3, gdef_path = (r, t) -> t >= 2 ? -0.5 * d.govdef0 : 0.0)
     rs = run_dynamics(build(d, o()), cut)
     @test all(==(0), rs.status.fiscal_iters)
     @test all(isapprox.(rs.agg.government, 1.0; atol = 1e-8))
-    hasfixture("tiny") && @test rs.regional.fiscal_rate[2] > 0.01
+    @test rs.regional.fiscal_rate[2] > 0.01
     rw = run_dynamics(build(d, o(labour = LabourClosure(wedge = :income_tax))), cut)
     # the wedge adds about 0.0074 to unemployment by the third period; about half is asserted
-    hasfixture("tiny") && @test rw.regional.unemployment[3] > rs.regional.unemployment[3] + 0.0035
+    @test rw.regional.unemployment[3] > rs.regional.unemployment[3] + 0.0035
     # the cap is on the rate the base carries, which exceeds the rate where the floor binds
     dp = load_data(datadir("example_small"))
     mc = build(dp, o())
@@ -266,14 +292,46 @@ end
     set_value!(mc.m[:TYR][dp.regions[qo]], (INCOME_TAX_CAP + 1) / 2)
     @test_throws r"effective rate of RegionB to the cap" _check_period((mm = mc, M = mc.m,
         Rg = dp.regions, prop = true, fis_itr = true, fscope = :national), 2)
-    # a cut the instrument meets only above the cap on that base is refused in the run
+    # a cut needing a rate above the cap is refused; the run keeps the earlier periods
     raise(x) = x * sum(mc.d.bhi_r) / sum(mc.hh.b0)
     cutk(k) = dynoff(n_periods = 2, gdef_path = (r, t) -> mc.d.govdef0 - k * sum(mc.hh.b0),
                      income_spillover = (r, t) -> t >= 2 ? mc.hh.b0[findfirst(==(r), dp.regions)] :
                                                             0.0)
     hi = raise(INCOME_TAX_CAP * (1 / q[qi] + 1) / 2 - 0.2)
     @test (0.2 + hi * sum(mc.hh.b0) / sum(mc.d.bhi_r)) * q[qi] >= INCOME_TAX_CAP
-    @test_throws r"to the cap" run_dynamics(build(dp, o()), cutk(hi))
+    # the unanchored run says its level is free
+    free(fix) = "; the run sets anchor = :off, so the price level of the lagged budget rules is " *
+                "free to drift, and $fix holds it"
+    drift = free("anchor = :require")
+    capped = Regex("^period 2: the income tax drives the effective rate of \\S+ to the cap of " *
+                   "[\\d.]+\\Q$drift\\E; trajectory truncated at period 1\$")
+    mr = build(dp, o())
+    rt = test_warns(() -> run_dynamics(mr, cutk(hi)), capped)
+    @test rt.agg.period == [1]
+    @test rt.status.period == [1, 2] && rt.status.status[2] == REFUSED_STATUS
+    @test rt.status.status[1] != REFUSED_STATUS
+    # a batch runs on past a refused scenario
+    rg = test_warns(() -> run_group(dp, o(), [("cut", cutk(hi)), ("base", dynoff(n_periods = 2))]),
+                    capped; allow = AUTO_EMISSIONS)
+    @test rg["cut"].agg.period == [1] && rg["base"].agg.period == [1, 2]
+    # a Monte Carlo draw the guard refuses fails, as its error did, and warns of no truncation
+    rm = test_warns(() -> run_montecarlo(dp, o(), cutk(hi),
+                                         MCSpec(tax = rng -> (ty = 1.0,)), 2; seed = 1);
+                    allow = AUTO_EMISSIONS)
+    @test rm.n_failed == 2 && rm.n_ok == 0
+    # a copy of the run, as the measurements and `_fork_root` hold, throws the refusal itself
+    cr = _start_run(build(dp, o()), cutk(hi); role = :copy)
+    @test _period!(cr, 1) !== false
+    own = Regex("^period 2: the income tax drives the effective rate of \\S+ to the cap of " *
+                "[\\d.]+\\Q$drift\\E\$")
+    @test_throws own _period!(cr, 2)
+    # without the anchor scale the remedy names the setting that builds it
+    nofix = Regex("^period 2: the income tax drives the effective rate of \\S+ to the cap of " *
+                  "[\\d.]+\\Q$(free("price_anchor = :index with anchor = :require"))\\E; " *
+                  "trajectory truncated at period 1\$")
+    rn = test_warns(() -> run_dynamics(build(dp, o(price_anchor = :none)), cutk(hi)), nofix;
+                    allow = AUTO_EMISSIONS)
+    @test rn.agg.period == [1] && rn.status.status[2] == REFUSED_STATUS
     @test 0.25 * q[qi] < INCOME_TAX_CAP
     rk = run_dynamics(build(dp, o()), dynoff(n_periods = 2,
         gdef_path = (r, t) -> mc.d.govdef0 - raise(0.05) * sum(mc.hh.b0)))
@@ -285,51 +343,51 @@ end
 end
 
 @testset "the propensity's own guards" begin
-    d = load_data(datadir("tiny"))
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("small_borrower"))
     dp = load_data(datadir("example_small"))
     # a benchmark rate at the cap on the household base, and a given one before the run
-    @test_throws r"reaches the cap" build(d, ModelOptions(income_tax = 0.995))
+    @test_throws r"reaches the cap" build(dp, ModelOptions(income_tax = 0.995))
     mp = build(dp, ModelOptions())
     q = mp.d.bhi_r ./ mp.hh.b0
     @test maximum(q) > 1
     @test_throws r"reaches the cap" run_dynamics(mp, dynoff(n_periods = 2,
         income_tax_rate = INCOME_TAX_CAP * (1 / maximum(q) + 1) / 2))
     # a proportional scale cannot move a zero marginal rate
-    hasfixture("tiny2") && @test_throws r"is not positive" build(d2, ModelOptions(investment = :johansen,
+    @test_throws r"is not positive" build(d2, ModelOptions(investment = :johansen,
         public_agents = :regional, investment_pool = :regional,
         external = ExternalClosure(target = :benchmark)))
-    hasfixture("tiny2") && @test_throws r"no region saves at a positive rate" build(d2, ModelOptions(skills = true,
+    @test_throws r"no region saves at a positive rate" build(d2, ModelOptions(skills = true,
         saving_by_source = :by_skill, skill_saving_rates = [0 0 0; 0.9 0.9 0.9],
         skill_saving_level = :absolute, investment = :johansen))
     # welfare = :saving refuses an affine region, the default borrower included
-    hasfixture("tiny2") && @test_throws r"calibrates an affine" build(d2, ModelOptions(welfare = :saving))
-    # the additive shift may not carry a rate out of [0, 1)
-    if hasfixture("tiny")
-        mj = build(d, ModelOptions(investment = :johansen, johansen_scaling = :additive))
-        @test_throws r"outside \[0, 1\)" run_dynamics(mj, dynoff(n_periods = 2,
-            epsilon = (r, t) -> t == 2 ? 0.9 : 0.0))
-    end
+    @test_throws r"calibrates an affine" build(d2, ModelOptions(welfare = :saving))
+    # RoW buys nothing here: without :mrio the lending row is singular
+    mj = build(dp, ModelOptions(trade = :mrio, investment = :johansen,
+                                johansen_scaling = :additive))
+    # the additive shift may not carry a rate out of [0, 1): the run stops before that period
+    outside = Regex("^period 2: the Johansen scale moves a saving rate of \\S+ to \\S+, " *
+                    "outside \\[0, 1\\); trajectory truncated at period 1\$")
+    rj = test_warns(() -> run_dynamics(mj, dynoff(n_periods = 2,
+        epsilon = (r, t) -> t == 2 ? 0.9 : 0.0)), outside)
+    @test rj.agg.period == [1] && rj.status.status[end] == REFUSED_STATUS
 end
 
 @testset "interest no agent pays is spent from saving; paid interest reaches income" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     mm = build(d, ModelOptions())
     r = d.regions[1]
     run_dynamics(mm, dynoff(n_periods = 2, debt0 = 1e6, debt_interest = 0.03))
-    hasfixture("tiny") && @test value(mm.m[:YXN][r]) ≈ 0.03e6
+    @test value(mm.m[:YXN][r]) ≈ 0.03e6
     sav = value(mm.m[:RA][r]) - d.borrow0_r[1]
     s = value(mm.m[:SPROP][r])
-    hasfixture("tiny") && @test value(mm.m[:CBUD][r]) ≈ (1 - s) * (value(mm.m[:CBUD][r]) + sav + 0.03e6) rtol = 1e-8
-    if hasfixture("tiny2")
-        d2 = load_data(datadir("tiny2"))
-        stock = dynoff(n_periods = 2, nfa0 = [1e5, 0.0], nfa_interest = 0.02)
-        mp = build(d2, ModelOptions(nfa_interest_incidence = :paid))
-        run_dynamics(mp, stock)
-        @test value(mp.m[:NFAI]["RegionA"]) ≈ 2000.0 rtol = 1e-7
-        # the tenfold buffer and no lever on the world agent under fixed foreign saving
-        @test value(mp.m[:ROW]) ≈ 11 * d2.xtot - 2000.0 rtol = 1e-7
-    end
+    @test value(mm.m[:CBUD][r]) ≈ (1 - s) * (value(mm.m[:CBUD][r]) + sav + 0.03e6) rtol = 1e-8
+    d2 = load_data(datadir("small_borrower"))
+    stock = dynoff(n_periods = 2, nfa0 = [1e5, 0.0], nfa_interest = 0.02)
+    mp = build(d2, ModelOptions(nfa_interest_incidence = :paid))
+    run_dynamics(mp, stock)
+    @test value(mp.m[:NFAI]["RegionA"]) ≈ 2000.0 rtol = 1e-7
+    # the tenfold buffer and no lever on the world agent under fixed foreign saving
+    @test value(mp.m[:ROW]) ≈ 11 * d2.xtot - 2000.0 rtol = 1e-7
     dp = load_data(datadir("example_small"))
     mc = build(dp, ModelOptions(trade = :mrio, public_agents = :regional,
                                 tax_incidence = :source_region, nfa_interest_incidence = :paid))
@@ -342,7 +400,7 @@ end
 end
 
 @testset "the benefit outlay in the period and indexed" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     r = d.regions[1]
     shk = dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0)
     for rule in (false, true)
@@ -361,7 +419,8 @@ end
     end
     mi = build(d, ModelOptions(benefit_share = 0.05, benefit_indexation = :cpi))
     run_dynamics(mi, dynoff(n_periods = 2, phil = (s, t) -> t == 2 ? 1.05 : 1.0))
-    hasfixture("tiny") && @test value(mi.hh.ben[1]) ≈ 0.05 * sum(d.l0) * consumer_price(mi, r) rtol = 1e-8
+    l1 = sum(d.l0[sectors_in(d, 1)])
+    @test value(mi.hh.ben[1]) ≈ 0.05 * l1 * consumer_price(mi, r) rtol = 1e-8
     @test_throws r"set benefit_rule = :replacement" build(d,
         ModelOptions(benefit_timing = :current))
     @test_throws r"set benefit_rule = :wage_bill" build(d,
@@ -369,7 +428,7 @@ end
 end
 
 @testset "the saving splits and the welfare measure replicate ($tag)" for (tag, name, les,
-        opts) in filter(p -> hasfixture(p[2]), (("depreciation", "example_big", false,
+        opts) in (("depreciation", "example_big", false,
                    ModelOptions(trade = :mrio, depreciation_fund = :rental)),
                   ("replacement", "example_big", false,
                    ModelOptions(trade = :mrio, public_agents = :regional,
@@ -381,16 +440,17 @@ end
                   ("enterprise and depreciation", "example_big", false,
                    ModelOptions(trade = :mrio, corporate_account = :accounts,
                                 corporate_saving = :enterprise, corporate_cfc = :retention)),
-                  ("affine", "tiny2", false, ModelOptions(propensity_form = :affine,
-                                                         marginal_saving_rate = [0.1, 0.8])),
-                  ("eles", "tiny", true, ModelOptions(les = true, les_saving = :supernumerary,
-                                                     welfare = :saving)),
-                  ("tiers", "tiny2", false, ModelOptions(skills = true,
-                   saving_by_source = :by_skill, skill_saving_rates = [0.05 0.1 0.2; 0.2 0.1 0.05])),
+                  ("affine", "example_small", false, ModelOptions(propensity_form = :affine,
+                   marginal_saving_rate = [0.8, 0.8, 0.7])),
+                  ("eles", "example_small", true, ModelOptions(les = true,
+                   les_saving = :supernumerary, welfare = :saving)),
+                  ("tiers", "example_small", false, ModelOptions(skills = true,
+                   saving_by_source = :by_skill,
+                   skill_saving_rates = [0.05 0.1 0.2; 0.2 0.1 0.05; 0.1 0.1 0.1])),
                   ("corporate net saving", "example_big", false,
                    ModelOptions(trade = :mrio, corporate_account = :accounts,
                                 corporate_saving = :enterprise, corporate_cfc = :replacement)),
-                  ("welfare", "tiny", false, ModelOptions(welfare = :saving))))
+                  ("welfare", "example_small", false, ModelOptions(welfare = :saving)))
     d = load_data(datadir(name); les = les)
     mm = build(d, opts)
     res = run_dynamics(mm, dynoff(n_periods = 3))
@@ -404,17 +464,17 @@ end
 end
 
 @testset "saving funds investment ($tag)" for (tag, name, opts) in
-        filter(p -> hasfixture(p[2]), (("national row", "tiny", ModelOptions(investment = :saving)),
-         ("lending targets", "prod_tiny_ext",
+        (("national row", "small_one_region", ModelOptions(investment = :saving)),
+         ("lending targets", "small_open",
           ModelOptions(investment = :saving, public_agents = :regional,
                        investment_pool = :regional, external = ExternalClosure(target = :benchmark))),
          ("closed peg", "example_small", ModelOptions(trade = :mrio, investment = :saving)),
          ("closed targets", "example_small", ModelOptions(trade = :mrio, investment = :saving,
           public_agents = :regional, investment_pool = :regional,
           external = ExternalClosure(target = :benchmark))),
-         ("fixed rate", "tiny", ModelOptions(investment = :saving,
+         ("fixed rate", "small_one_region", ModelOptions(investment = :saving,
                                              external = fixed_real_exchange())),
-         ("under the rule", "tiny", ruleopts(investment = :saving))))
+         ("under the rule", "small_one_region", ruleopts(investment = :saving)))
     d = load_data(datadir(name))
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0)
     mm = build(d, opts)
@@ -433,8 +493,8 @@ end
     end
 end
 
-hasfixture("tiny") && @testset "the saving propensity adjusts to fixed investment" begin
-    d = load_data(datadir("tiny"))
+@testset "the saving propensity adjusts to fixed investment" begin
+    d = load_data(datadir("small_one_region"))
     shk = dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0)
     mp = build(d, ModelOptions(investment = :johansen))
     rp = run_dynamics(mp, shk)
@@ -451,7 +511,7 @@ hasfixture("tiny") && @testset "the saving propensity adjusts to fixed investmen
 end
 
 @testset "the propensity closure is homogeneous in the numeraire" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     r = d.regions[1]
     # the realised rule is a nominal level, so the real deficit keeps the system homogeneous
     at(pfx) = (mm = build(d, ModelOptions(income_tax = 0.2, deficit_closure = :real));
@@ -468,8 +528,8 @@ end
     @test p2 ≈ 2 * p1 rtol = 1e-8
 end
 
-hasfixture("tiny2") && @testset "tier rates scale the propensity" begin
-    d2 = load_data(datadir("tiny2"))
+@testset "tier rates scale the propensity" begin
+    d2 = load_data(datadir("small_borrower"))
     tier(sk; kw...) = ModelOptions(; skills = true, saving_by_source = :by_skill,
                                    skill_saving_rates = sk, skill_saving_level = :proportional, kw...)
     sp(m) = [value(m.m[:SPROP][r]) for r in d2.regions]
@@ -495,7 +555,7 @@ hasfixture("tiny2") && @testset "tier rates scale the propensity" begin
     rb = run_dynamics(mb, shk).regional
     @test rb.ev[(rb.period .== 2) .& (rb.region .== "RegionB")][1] < 0
     # the tier rates follow the Johansen scale, and the recalibrated stock replicates
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     mj = build(d, ModelOptions(skills = true, saving_by_source = :by_skill,
         skill_saving_rates = [0.05, 0.1, 0.3], skill_saving_level = :proportional,
         investment = :johansen))
@@ -507,8 +567,8 @@ hasfixture("tiny2") && @testset "tier rates scale the propensity" begin
         tier([0 0 0; 0.05 0.1 0.2]))
     @test_throws r"differ by tier" build(d2, tier([0.05 0.1 0.2; 0.2 0.1 0.05];
         propensity_form = :average))
-    @test_throws r"a tier rate of one or more" build(d2, tier([0.1 0.1 0.1; 0.001 0.001 0.9]))
-    @test_throws r"a tier rate of one or more" build(d2, tier([0.1 0.1 0.1; 0.001 0.001 0.9];
+    @test_throws r"a tier rate of one or more" build(d2, tier([0.1 0.1 0.1; 0.9 0.001 0.001]))
+    @test_throws r"a tier rate of one or more" build(d2, tier([0.1 0.1 0.1; 0.9 0.001 0.001];
         propensity_form = :affine, marginal_saving_rate = [0.5, 0.5]))
     @test_throws Refusal build(d2, tier([0.1, 0.1, 0.1]; skill_saving_level = :nope))
 end
@@ -535,7 +595,7 @@ end
     @test mr.hh.dep0 .+ mr.hh.ret0 ≈ mt.hh.dep0 .+ mt.hh.ret0 rtol = 1e-12
     @test mr.hh.ret0 ≈ mt.hh.ret0 .- (1 .- mt.hh.fdep) .* cfc rtol = 1e-9
     @test sp(mr) ≈ sp(mt) rtol = 1e-12
-    # net retention has the sign of corporate gross saving less capital consumption, negative for RegionC
+    # net retention has the sign of corporate gross saving less cfc, negative for RegionC
     at(k) = de.accounts_r[:, findfirst(==(k), ACCOUNT_ITEMS)]
     live = mr.hh.ret0 .!= 0
     @test sign.(mr.hh.ret0[live]) == sign.(at(:corp_gross_saving) .- at(:corp_cfc))[live]
@@ -558,12 +618,18 @@ end
     @test [value(mr.hh.ret[x]) for x in 1:R] ≈ cr.kappa .* (cr.sc .- mr.hh.ccr0) .* kinc rtol = 1e-9
     @test_throws r"set corporate_saving = :enterprise" build(de,
         ModelOptions(trade = :mrio, corporate_cfc = :retention))
-    @test_throws r"depreciation_fund = :replacement" build(de,
-        ModelOptions(; o..., depreciation_fund = :rental, corporate_cfc = :retention))
+    @test_throws r"set corporate_saving = :enterprise and a depreciation fund$" build(de,
+        ModelOptions(; o..., depreciation_fund = :none, corporate_cfc = :retention))
+    # a rental fund keeps corporate cfc in the retention, as :retention states
+    rt = build(de, ModelOptions(; o..., depreciation_fund = :rental, corporate_cfc = :retention))
+    rr = build(de, ModelOptions(; o..., depreciation_fund = :rental))
+    @test rt.hh.dfund === rr.hh.dfund === :rental
+    @test rt.hh.fdep == rr.hh.fdep == mt.hh.fdep && any(<(1), rt.hh.fdep)
+    @test rt.hh.dep0 == rr.hh.dep0 && rt.hh.ret0 == rr.hh.ret0 && sp(rt) == sp(rr)
 end
 
 @testset "the observed household saving is read on the sector accounts" begin
-    dk = load_data(datadir("exio3_klems"))
+    dk = load_data(datadir("example_big"))
     at(k) = dk.accounts_r[:, findfirst(==(k), ACCOUNT_ITEMS)]
     p3 = at(:hhnp_cons)
     live = isfinite.(p3)
@@ -574,7 +640,7 @@ end
     @test xd[live] ≈ ((at(:hhnp_disp_income) .- p3) ./ p3 .* dk.c0_r)[live] rtol = 1e-12
     @test all(isnan, xa[.!live]) && all(isnan, xd[.!live])
     # the region the accounts omit keeps the residual source, and the benchmark replicates
-    mm = @test_logs (:warn, r"no observed household saving for RoW") match_mode = :any build(dk,
+    mm = @test_logs (:warn, r"^propensity_source = :accounts: no observed household saving for RoW,") build(dk,
         o())
     @test mm.hh.obs == live && mm.hh.xb[live] == xa[live]
     res = run_dynamics(mm, dynoff(n_periods = 2))
@@ -586,10 +652,11 @@ end
 @testset "the residual fund rides the household base and replicates" begin
     mrio = (; trade = :mrio)
     ent = (; corporate_account = :accounts, corporate_saving = :enterprise)
-    for (fx, tr, regs) in (("example_big", mrio, ("RegionB", "RegionA", "RegionC")),
-                           ("exio3_tiny_ext", (;), ("RegionA", "RegionB")),
-                           ("exio3_klems", mrio, ("RegionA", "RegionB")))
-        d = load_data(datadir(fx))
+    for (fx, lk, tr, regs) in (("example_big", (;), mrio, ("RegionB", "RegionA", "RegionC")),
+                               ("big_open", (;), (;), ("RegionA", "RegionB")),
+                               ("example_big", (; tax_shed = :proportional), mrio,
+                                ("RegionB", "RegionA", "RegionC")))
+        d = load_data(datadir(fx); lk...)
         for obsf in (:adjusted, :disposable), cs in ((;), ent)
             mm = build(d, ModelOptions(; tr..., cs..., propensity_source = :accounts,
                                        observed_saving = obsf))
@@ -636,7 +703,7 @@ end
     dn = load_data(fixture_with("example_big",
         md -> foreach(r -> delete!(md, "tot_cfc_$r"), de.regions)))
     of = o(corporate_account = :accounts, corporate_cfc_basis = :share)
-    mf = @test_logs (:warn, r"capital consumption for RegionB, RegionA, RegionC") match_mode = :any build(dn, of)
+    mf = test_warns(() -> build(dn, of), NO_CORP_CFC; allow = CORP_NOTES)
     @test mf.hh.fdep ≈ 1 .- corporate_rates(mf.d, mf.opts).kappa rtol = 1e-12
     dx = load_data(fixture_with("example_big", md -> md["tot_cfc_RegionB"] = repr(1.0)))
     @test_throws r"exceeds the economy's" build(dx, of)
@@ -677,7 +744,7 @@ end
         lam, _ = capital_root(dp, mo; kw...)
         @test lam <= m + 0.001
     end
-    # exio3_tiny regional reads 0.9697 under either indexation
+    # the regional root under either indexation
     for kw in ((;), (; indexation = :current))
         lam, _ = capital_root(de, ModelOptions(public_agents = :regional,
                                                depreciation_fund = :benchmark); kw...)
@@ -696,7 +763,7 @@ end
 end
 
 @testset "the fund rides the stock the held return moves" begin
-    d = load_data(datadir("prod_tiny_ext"))
+    d = load_data(datadir("small_open"))
     S1 = Set(d.sectors[sectors_in(d, 1)])
     mr = build(d, ModelOptions(capital_supply = :return))
     mb = build(d, ModelOptions(capital_supply = :return, depreciation_fund = :benchmark))
@@ -721,4 +788,75 @@ end
     mw = build(dp, ModelOptions(welfare = :saving))
     @test mw.hh.dfund !== :none
     @test abs(run_dynamics(mw, dynoff(n_periods = 1)).agg.ev[1]) <= 1e-6 * sum(dp.c0_r)
+end
+
+@testset "a household with no income left is told why, on its last accepted period" begin
+    d = load_data(datadir("example_small"))
+    pc = 0.25 / maximum(d.co2 ./ d.x0)
+    path(a) = (s, t) -> pc * a * (min(t, 8) - 1)
+    num = raw"[-\d.e+]+"
+    hint = "; depreciation_fund = :benchmark holds the depreciation fund at replacement cost " *
+           "whatever the capital earns, and depreciation_fund = :rental scales it with " *
+           "capital income"
+    funds = Regex("^period \\d+: the funds RoW saves apart \\($num\\) exceed its owned capital " *
+                  "income \\($num\\), so its other income pays for them\\Q$hint\\E\$")
+    # the run keeps the accepted periods and ends on the refused one, whose message it returns
+    function stop(m, t, re, dy = DynOptions(n_periods = 8, carbon_price = path(1.0)),
+                  notes = (funds,))
+        logs, r = Test.collect_test_logs(() -> run_dynamics(m, dy))
+        tail = Regex(re * "; trajectory truncated at period $(t - 1)\$")
+        check_logs(logs, notes..., tail)
+        @test maximum(r.agg.period) == t - 1
+        @test r.status.status[end] == REFUSED_STATUS
+        return string(first(l.message for l in logs if occursin(tail, string(l.message))))
+    end
+    head(t) = "^period $t: the consuming household of RoW has no income left to spend; in " *
+              "period $(t - 1), the last accepted, its income after direct tax was $num " *
+              "against $num in funds saved apart"
+    saved = "; RoW's carbon receipts \\($num\\) go to the government, whose realised deficit " *
+            "saves them to fund investment rather than household income, and "
+    lump = "fiscal = :balanced with fiscal_instrument = :lump_sum and deficit_closure = :auto " *
+           "returns them to households"
+    both = head(8) * "\\Q$hint\\E" * saved * "carbon_revenue = :household or " * lump
+    # the receipts the government saves are named with the settings that return them
+    e = stop(build(d, ModelOptions(trade = :mrio, carbon = :tax)), 8, both)
+    # the amounts are period 7's, not the refused solve's
+    m7 = build(d, ModelOptions(trade = :mrio, carbon = :tax))
+    test_warns(() -> run_dynamics(m7, DynOptions(n_periods = 7, carbon_price = path(1.0))), funds)
+    ri = findfirst(==("RoW"), d.regions)
+    sig(x) = round(x; sigdigits = 4)
+    f7 = sum(_solved_value(f[ri]) for f in (m7.hh.dep, m7.hh.ret, m7.hh.zf))
+    @test occursin("was $(sig(value(m7.hh.yinc[ri]))) against $(sig(f7)) in funds", e)
+    # regional governments save the receipts alike
+    stop(build(d, ModelOptions(trade = :mrio, carbon = :tax, public_agents = :regional)), 8, both)
+    # receipts the households already receive leave the fund alone in the message
+    stop(build(d, ModelOptions(trade = :mrio, carbon = :tax, carbon_revenue = :household,
+                               fiscal = :balanced, fiscal_instrument = :lump_sum)), 8,
+         head(8) * "\\Q$hint\\E")
+    # a cap that needs its receipts is not offered the rebate
+    e0 = sum(d.co2)
+    stop(build(d, ModelOptions(trade = :mrio, carbon = :ets, ets_clearing = :auxiliary)), 4,
+         head(4) * "\\Q$hint\\E" * saved * lump,
+         DynOptions(n_periods = 6, ets_cap = t -> e0 * max(0.03, 1 - 0.2 * (t - 1))))
+    # a stop neither the fund nor the receipts account for names neither; no funds, no amount
+    dc = _start_run(m7, DynOptions(n_periods = 2))
+    dc.hhlast["RoW"] = (; t = 1, yinc = 3.0e7, funds = 1.5e7, dep = 1.5e7, rent = 3.0e7,
+                        over = false, carb = 1.0e6)
+    @test occursin(Regex(head(2) * "\$"), _no_income(dc, 2, ri, "RoW"))
+    dc.hhlast["RoW"] = (; t = 1, yinc = 3.0e7, funds = 0.0, dep = 0.0, rent = 3.0e7,
+                        over = false, carb = 0.0)
+    @test endswith(_no_income(dc, 2, ri, "RoW"), "its income after direct tax was 3.0e7")
+    # nor is the rebate offered where the cap prices the household's fuel
+    mh = test_warns(() -> build(d, ModelOptions(trade = :mrio, carbon = :ets, carbon_hh = true,
+                                                household_emissions = :fuel)),
+                    r"^household_emissions = :fuel: fuel is under half of the household's purchases")
+    dh = _start_run(mh, DynOptions(n_periods = 2, ets_cap = t -> e0))
+    dh.hhlast["RoW"] = (; t = 1, yinc = 1.0e7, funds = 1.6e7, dep = 1.6e7, rent = 2.0e6,
+                        over = true, carb = 2.0e7)
+    @test occursin(Regex(head(2) * "\\Q$hint\\E" * saved * lump * "\$"),
+                   _no_income(dh, 2, ri, "RoW"))
+    # a fund that moves with capital income leaves the household its wages
+    mr = build(d, ModelOptions(trade = :mrio, carbon = :tax, depreciation_fund = :rental))
+    r = test_warns(() -> run_dynamics(mr, DynOptions(n_periods = 8, carbon_price = path(1.0))))
+    @test maximum(r.agg.period) == 8
 end

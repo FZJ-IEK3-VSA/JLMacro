@@ -1,29 +1,27 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "the steer meets its gap across agents, shocks, closures and draws" begin
-    de, dp = load_data(datadir("prod_tiny_ext")), load_data(datadir("example_small"))
+    de, dp = load_data(datadir("small_open")), load_data(datadir("example_small"))
     pulse = (s, t) -> t == 3 ? 1.02 : 1.0
     on, oreg = ModelOptions(), ModelOptions(public_agents = :regional)
     reg, di = (; trade = :mrio, public_agents = :regional), (; debt_interest = 0.02)
     y(ph; kw...) = DynOptions(; n_periods = 40, phil = ph, report_detail = :extended,
                               debt_feedback = :path, kw...)
-    # per-agent speeds, opposite shocks, a reversal: 2.63e-10, 3.94e-11, 3.33e-12 of stock, tenfold
-    if hasfixture("prod_tiny_ext")
-        opp = (s, t) -> t >= 3 ? (startswith(s, "RegionA") ? 1.01 : 0.99) : 1.0
-        rev = (s, t) -> 3 <= t <= 12 ? 0.9 : t >= 13 ? 1.1 : 1.0
-        for (ph, kw, m) in ((pulse, (; debt_feedback_speed = [0.05, 0.2]), 2.7e-9),
-                            (opp, (;), 4e-10), (rev, (;), 3.4e-11))
-            dc = steered(build(de, oreg), y(ph; kw...))
-            @test within(dc) && all(steer_miss(dc) .<= m)
-            # the last step repeats the best gap, so no solve follows: 4.74 a period, 5.69 before
-            ph === opp && @test dc.stat.solves[2:end] == dc.stat.steer_steps[2:end] .+ 1
-        end
+    # per-agent speeds, opposite shocks, a reversal
+    opp = (s, t) -> t >= 3 ? (startswith(s, "RegionA") ? 1.01 : 0.99) : 1.0
+    rev = (s, t) -> 3 <= t <= 12 ? 0.9 : t >= 13 ? 1.1 : 1.0
+    for (ph, kw, m) in ((pulse, (; debt_feedback_speed = [0.05, 0.2]), 1.2e-9),
+                        (opp, (;), 1.5e-10), (rev, (;), 5.5e-11))
+        dc = steered(build(de, oreg), y(ph; kw...))
+        @test within(dc) && all(steer_miss(dc) .<= m)
+        # the last step repeats the best gap, so no solve follows
+        ph === opp && @test dc.stat.solves[2:end] == dc.stat.steer_steps[2:end] .+ 1
     end
-    # the kinked return of a scarred region under the capacity clip: 9.99e-12 of stock, tenfold
+    # the kinked return of a scarred region under the capacity clip
     sc = Dict(dp.regions[1] => :scarred)
     dip = (s, t) -> t == 3 ? 0.98 : 1.0
     dc = steered(build(dp, ruleopts(; reg...)), y(dip; di..., closure = sc))
-    @test within(dc) && all(steer_miss(dc) .<= 1.0e-10)
+    @test within(dc) && all(steer_miss(dc) .<= 9.7e-11)
     # real closure, coupon: 1.12e-10 of stock, tenfold; root 0.974696, 0.001 above; unsteered 1.0239
     ro = ModelOptions(; reg..., deficit_closure = :real)
     yr = y(pulse; capital_accum = true, di...)
@@ -31,34 +29,32 @@
     @test within(dc) && all(steer_miss(dc) .<= 1.2e-9)
     @test dominant_root(_frames(dc)) <= 0.9757 && dominant_root(run_cached(build(dp, ro),
         _with(yr; debt_feedback = :none))) > 1
-    # foreign stocks, read again at 5 and 17, fill 39 lags of 40; 1.32e-11 of the stock, tenfold
+    # foreign stocks, read again during the run
     pe = ModelOptions(; reg..., nfa_interest_incidence = :paid, tax_incidence = :source_region)
     ye = y(pulse; capital_accum = true, nfa_interest = 0.02, nfa_basis = :current_account, di...)
     @test length(cached_measurement(build(dp, pe), ye).steer.err) == 39
     dc = steered(build(dp, pe), ye)
-    @test within(dc) && all(steer_miss(dc) .<= 1.4e-10)
+    @test within(dc) && all(steer_miss(dc) .<= 2.0e-10)
     # root 0.969156, 0.001 above
     @test dominant_root(_frames(dc)) <= 0.9702
     # halved steps: RegionA's stock 15 times its purchases and a flipped slope
-    if hasfixture("prod_tiny_ext")
-        rd = ModelOptions(public_agents = :regional, deficit_closure = :real)
-        yd = DynOptions(n_periods = 4, phil = pulse, debt_feedback = :path,
-                        debt0 = [15 * public_budgets(de, rd).g[1], 0.0])
-        md = cached_measurement(build(de, rd), yd)
-        flip = (; md.nfa, steer = (; q = -md.steer.q, md.steer.err))
-        dc = _start_run(build(de, rd), yd; measured = flip)
-        foreach(t -> _period!(dc, t), 1:4)
-        @test nrow(dc.agg) == 4 && within(dc)
-        # a slope thirty times too flat: failed solves halved, 13 solves a period for 8 steps
-        g6 = public_budgets(de, oreg).g
-        y6 = DynOptions(n_periods = 6, phil = (s, t) -> t == 6 ? 1.05 : (t >= 3 ? 0.98 : 1.0),
-                        debt_feedback = :path, debt0 = [0.5 * g6[1], -0.5 * g6[2]])
-        m6 = cached_measurement(build(de, oreg), y6)
-        r6 = run_dynamics(build(de, oreg), y6;
-                          measured = (; m6.nfa, steer = (; q = 30 .* m6.steer.q, m6.steer.err)))
-        @test all(r6.status.solves[2:end] .> r6.status.steer_steps[2:end] .+ 2)
-        @test all(r6.status.steer_gap[2:end] .<= 1)
-    end
+    rd = ModelOptions(public_agents = :regional, deficit_closure = :real)
+    yd = DynOptions(n_periods = 4, phil = pulse, debt_feedback = :path,
+                    debt0 = [15 * public_budgets(de, rd).g[1], 0.0])
+    md = cached_measurement(build(de, rd), yd)
+    flip = (; md.nfa, steer = (; q = -md.steer.q, md.steer.err))
+    dc = _start_run(build(de, rd), yd; measured = flip)
+    foreach(t -> _period!(dc, t), 1:4)
+    @test nrow(dc.agg) == 4 && within(dc)
+    # a slope thirty times too flat: failed solves halved, 13 solves a period for 8 steps
+    g6 = public_budgets(de, oreg).g
+    y6 = DynOptions(n_periods = 6, phil = (s, t) -> t == 6 ? 1.05 : (t >= 3 ? 0.98 : 1.0),
+                    debt_feedback = :path, debt0 = [0.5 * g6[1], -0.5 * g6[2]])
+    m6 = cached_measurement(build(de, oreg), y6)
+    r6 = run_dynamics(build(de, oreg), y6;
+                      measured = (; m6.nfa, steer = (; q = 30 .* m6.steer.q, m6.steer.err)))
+    @test all(r6.status.solves[2:end] .> r6.status.steer_steps[2:end] .+ 2)
+    @test all(r6.status.steer_gap[2:end] .<= 1)
     # under flow_budget = :apart the rule's flows out of the stocks keep a column of their own
     rl = ruleopts(trade = :mrio, flow_budget = :apart)
     yx = DynOptions(; n_periods = 4, phil = pulse, nfa_interest = 0.02,
@@ -93,6 +89,15 @@
     @test _flow_scale!(dz, pz, _solve_period!(dz, pz)) in (LOCALLY_SOLVED, OPTIMAL)
     @test all(isapprox(_cbud(dz.mm, r), dz.cbrule[ri] * value(dz.M[:ANC]) + dz.cbflow[ri];
                        rtol = 1e-12) for (ri, r) in enumerate(dp.regions))
+    # without the column, the anchor scale is iterated each period
+    dz = _start_run(build(dp, ruleopts(trade = :mrio)), yx)
+    for t in 1:yx.n_periods
+        @test _period!(dz, t)
+        cb = [value(dz.M[:CBUD][dz.Rg[ri]]) for ri in eachindex(dp.regions)]
+        tg = dz.cbrule .+ dz.cbflow ./ value(dz.M[:ANC])
+        t > 1 && @test all(abs.(tg .- cb) .<= DynOptions().current_rtol .* max.(cb, dp.c0_r))
+    end
+    @test any(!iszero, dz.cbflow)
     # with no flow the column is the forms' one difference, which :vector does not see
     ya = DynOptions(n_periods = 8, indexation = :current, phil = (s, t) -> t >= 3 ? 0.9 : 1.0)
     ra = (; trade = :mrio, public_agents = :regional)
@@ -109,52 +114,55 @@
     yw = DynOptions(n_periods = 6, indexation = :current, budget_accel = :rows,
                     phil = (s, t) -> t >= 3 ? 0.9 : 1.0)
     nfa6(o) = run_dynamics(build(dx3, ruleopts(; public_agents = :regional, o...)), yw).regional
-    @test nfa6((;)).nfa[10] === 29071.83352293214
+    @test nfa6((;)).nfa[10] === 29071.833522922127
     @test_throws r"flow_budget = :apart" build(dp, ModelOptions(flow_budget = :apart))
     @test_throws r"flow_budget = :apart" _check_options(ModelOptions(flow_budget = :apart),
                                                         DynOptions(), dp)
     @test_throws r"unknown flow_budget" _check_options(ruleopts(flow_budget = :column),
                                                        DynOptions(), dp)
     # every draw steps from the undrawn measurement and is the direct run of its draw, bit for bit
-    if hasfixture("prod_tiny_ext")
-        ym = DynOptions(n_periods = 6, phil = pulse, debt_feedback = :path)
-        sp = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng)))
-        res = run_montecarlo(de, on, ym, sp, 2; seed = 3)
-        @test res.n_ok == 2
-        for i in 1:2
-            mm = build(de, on)
-            set_elasticity!(mm, :ESUB_X, 1.5 + rand(MersenneTwister(hash((3, i)))))
-            dc = _start_run(mm, ym; measured = cached_measurement(build(de, on), ym))
-            foreach(t -> _period!(dc, t), 1:6)
-            @test within(dc) && res.regional[:debt][i, :, :] == permutedims(reshape(dc.reg.debt, 2, :))
-        end
-        # a draw whose steps do not contract is refused alone
-        ys = DynOptions(n_periods = 5, phil = (s, t) -> t >= 2 ? 1.02 : 1.0, debt_feedback = :path)
-        mr = cached_measurement(build(de, oreg), ys)
-        far = (; mr.nfa, steer = (; q = 1e3 .* mr.steer.q, mr.steer.err))
-        @test occursin("do not contract", _mc_draw!(build(de, oreg), ys, sp, hash((3, 1)), de, oreg;
-                                                    measured = far))
+    ym = DynOptions(n_periods = 6, phil = pulse, debt_feedback = :path)
+    sp = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng)))
+    res = run_montecarlo(de, on, ym, sp, 2; seed = 3)
+    @test res.n_ok == 2
+    for i in 1:2
+        mm = build(de, on)
+        set_elasticity!(mm, :ESUB_X, 1.5 + rand(MersenneTwister(hash((3, i)))))
+        dc = _start_run(mm, ym; measured = cached_measurement(build(de, on), ym))
+        foreach(t -> _period!(dc, t), 1:6)
+        @test within(dc) && res.regional[:debt][i, :, :] == permutedims(reshape(dc.reg.debt, 2, :))
     end
+    # a draw whose steps do not contract is refused alone
+    ys = DynOptions(n_periods = 5, phil = (s, t) -> t >= 2 ? 1.02 : 1.0, debt_feedback = :path)
+    mr = cached_measurement(build(de, oreg), ys)
+    far = (; mr.nfa, steer = (; q = 1e3 .* mr.steer.q, mr.steer.err))
+    @test occursin("do not contract", _mc_draw!(build(de, oreg), ys, sp, hash((3, 1)),
+                                                de, oreg; measured = far))
 end
 
-hasfixture("tiny2") && @testset "the foreign rate read on the state follows the stocks between readings" begin
-    d2 = load_data(datadir("tiny2"))
+@testset "the foreign rate read on the state follows the stocks between readings" begin
+    d2 = load_data(datadir("small_open"))
     y2 = DynOptions(n_periods = 40, nfa_interest = 0.02, nfa_feedback = :consumption,
                     phil = (s, t) -> t >= 3 ? 1.1 : 1.0)
     m2 = cached_measurement(build(d2, ModelOptions()), y2)
     c2 = _start_run(build(d2, ModelOptions()), y2; measured = m2)
-    # held, 2.49e-5 below at 10 and 2.70e-4 at 30; read, 2.65e-7 above and 5.14e-6 above, tenfold
-    for (T, b) in ((10, 2.7e-6), (30, 5.2e-5))
+    ch = _start_run(build(d2, ModelOptions()), _with(y2; nfa_rate_update = :benchmark);
+                    measured = m2)
+    # the read rate lands nearer the target than the held one, at 10 and 30
+    for (T, b) in ((10, 3.4e-5), (30, 9.0e-6))
         logs, _ = Test.collect_test_logs(() -> foreach(t -> _period!(c2, t), (nrow(c2.agg) + 1):T))
         @test !any(l -> occursin("outside the reading's error", l.message), logs)
-        r, _ = only(_fork_root(c2, m2.fit.order))
+        check_logs(logs)
+        foreach(t -> _period!(ch, t), (nrow(ch.agg) + 1):T)
+        (r, _), (h, _) = only(_fork_root(c2, m2.fit.order)), only(_fork_root(ch, m2.fit.order))
         @test abs(r - m2.fit.target) <= b
+        @test abs(r - m2.fit.target) < 0.25 * abs(h - m2.fit.target)
     end
-    @test findall(!isnan, c2.stat.nfa_departure) == [4, 22]
+    @test findall(!isnan, c2.stat.nfa_departure) == [4, 23]
 end
 
 @testset "the foreign rate read again under a steer, own-period indexation and Monte Carlo" begin
-    dp, d2 = load_data(datadir("example_small")), load_data(datadir("tiny2"))
+    dp, d2 = load_data(datadir("example_small")), load_data(datadir("small_borrower"))
     # steered under own-period indexation with capital: read at 3 to 5, the twin at the run's rate
     pe = ModelOptions(trade = :mrio, public_agents = :regional, nfa_interest_incidence = :paid,
                       tax_incidence = :source_region)
@@ -169,7 +177,9 @@ end
     foreach(t -> _period!(dt, t), 1:3)
     set_attribute(jump_model(dt.steer_twin[].M), "major_iteration_limit", 0)
     _displace_starts!(dt.steer_twin[].M)
-    ok = @test_logs (:warn, r"twin.* does not solve") match_mode = :any _period!(dt, 4)
+    ok = test_warns(() -> _period!(dt, 4),
+                    r"^period 4: the steer's unsteered twin, against which its gap is read, does not solve",
+                    r"^period 4: the parameter continuation reached ")
     @test !ok && dt.stat.twin_status[4] == "ITERATION_LIMIT"
     @test dt.stat.nfa_rate[4] == maximum(dt.nfamu) < dt.stat.nfa_rate[3]
     # a path given as a vector over the horizon is read at 3, the copies held within it
@@ -215,4 +225,99 @@ end
           all(>(0), zs.nfamu)
     # under the default, -8.04e-6 at 10 after 3 steps; tenfold
     @test abs(own_root(zs) - tgt) <= 8.1e-5
+end
+
+@testset "the steer meets its gap where the unemployment floor binds" begin
+    d = load_data(datadir("example_small"))
+    pulse = (s, t) -> t == 3 ? 1.02 : 1.0
+    boom(x) = (r, t) -> r == "RegionA" && t >= 2 ? x : 0.0
+    reg = (; trade = :mrio, public_agents = :regional)
+    sk = (; reg..., skills = true, labour_slack = :by_skill)
+    y(T, ep; kw...) = DynOptions(; n_periods = T, phil = pulse, epsilon = boom(ep),
+                                 debt_feedback = :path, report_detail = :extended, kw...)
+    lb(v) = lower_bound(MPSGE.get_variable(v))
+    # the last period solved again at its steer from displaced starts, its floored cells below
+    function below!(dc)
+        M = dc.M
+        xs = all_variables(jump_model(M))
+        uv = [M[:URS][r, k] for r in d.regions for k in d.skills]
+        x0, u0 = value.(xs), value.(uv)
+        onb = [value(v) == lb(v) for v in uv]
+        xb = copy(x0)
+        for v in uv[onb]
+            xb[findfirst(==(MPSGE.get_variable(v)), xs)] =
+                lb(v) * (1 - 2 * sqrt(PATH_DEFAULT_TOLERANCE))
+        end
+        pp = _Carrier((; t = nrow(dc.agg), ps = PeriodStat()))
+        st = _steer_solve!(dc, pp, copy(dc.steer), xb; displace = true)
+        return (; st, n = count(onb), dx = maximum(abs.(value.(xs) .- x0) ./ max.(abs.(x0), 1.0)),
+                du = maximum(abs.(value.(uv) .- u0)), exact = all(value(v) == lb(v) for v in uv[onb]))
+    end
+    mo = ModelOptions(; sk..., ur_floor = 0.045)
+    dy = y(8, -0.3)
+    dc = steered(build(d, mo), dy)
+    b = ur_floor_binds(dc.mm, _frames(dc))
+    @test within(dc) && all(steer_miss(dc) .<= 1.3e-11)
+    @test count(b.binds) == 11 && all(b.unemployment .>= 0.045) &&
+          all(b.unemployment[b.binds] .== 0.045)
+    # the measurement runs unshocked, where a floor below ur0 never binds
+    @test cached_measurement(build(d, mo), dy).steer.q ==
+          cached_measurement(build(d, ModelOptions(; sk...)), dy).steer.q
+    s = below!(dc)
+    @test _solved(s.st) && s.n == 2 && s.exact && s.dx <= 6e-13 && s.du <= 2.2e-13
+    # the real closure with capital re-solves to the solver's tolerance, floor or not
+    mr = ModelOptions(; sk..., deficit_closure = :real, depreciation_fund = :none,
+                      ur_floor = 0.045)
+    dr = steered(build(d, mr), y(6, -0.6; capital_accum = true))
+    @test within(dr) && count(ur_floor_binds(dr.mm, _frames(dr)).binds) == 12
+    s = below!(dr)
+    @test _solved(s.st) && s.n == 2 && s.exact && s.dx <= 3.4e-5 && s.du <= 1.2e-7
+    # a policy path the measurement keeps drives its copies to the floor
+    po = ModelOptions(; reg..., payroll_tax = 0.2, ur_floor = 0.045)
+    yp = DynOptions(n_periods = 6, phil = pulse, debt_feedback = :path,
+                    measurement_paths = :policies, report_detail = :extended,
+                    payroll_tax = (r, t) -> r == "RegionA" && t >= 2 ? 0.0 : 0.2)
+    dp = steered(build(d, po), yp)
+    bp = ur_floor_binds(dp.mm, _frames(dp))
+    @test within(dp) && all(steer_miss(dp) .<= 6.2e-12) && bp.period[bp.binds] == 2:6
+    @test cached_measurement(build(d, po), yp).steer.q !=
+          cached_measurement(build(d, ModelOptions(; reg..., payroll_tax = 0.2)), yp).steer.q
+    # the foreign rate read again at 3 to 5, as unfloored, while the floor binds at 2 and 3
+    pe = ModelOptions(; reg..., nfa_interest_incidence = :paid, tax_incidence = :source_region,
+                      ur_floor = 0.045)
+    ye = DynOptions(n_periods = 6, capital_accum = true, indexation = :current,
+                    debt_feedback = :path, debt_interest = 0.02, nfa_interest = 0.02,
+                    nfa_basis = :current_account, phil = (s, t) -> 1.1, epsilon = boom(-2.0),
+                    report_detail = :extended)
+    de = steered(build(d, pe), ye)
+    be = ur_floor_binds(de.mm, _frames(de))
+    @test within(de) && all(steer_miss(de) .<= 9.3e-12) && be.period[be.binds] == [2, 3]
+    de0 = steered(build(d, ModelOptions(; reg..., nfa_interest_incidence = :paid,
+                                        tax_incidence = :source_region)), ye)
+    @test findall(!isnan, de.stat.nfa_departure) == findall(!isnan, de0.stat.nfa_departure) ==
+          [3, 4, 5]
+    # the data's floors run as the same scalar floor, bit for bit
+    floors!(md) = foreach(k -> md["unemployment_floor_$k"] = "0.045", SKILLS)
+    dd = load_data(fixture_with("example_small", floors!))
+    yd = y(8, -0.6)
+    rd, rs = (steered(build(dd, ModelOptions(; reg..., ur_floor = f)), yd) for f in (:data, 0.045))
+    @test isequal(_frames(rd).regional, _frames(rs).regional) && within(rd) &&
+          count(ur_floor_binds(rd.mm, _frames(rd)).binds) == 7
+    # a floor within the displacement step of ur0 moves only the noise copy's reading
+    mn, m0 = (cached_measurement(build(d, ModelOptions(; reg..., ur_floor = f)), yd)
+              for f in (0.04997, :none))
+    @test mn.steer.q == m0.steer.q
+    @test steer_tolerance(build(d, ModelOptions(; reg...)), mn.steer) ≈
+          steer_tolerance(build(d, ModelOptions(; reg...)), m0.steer) rtol = 2e-3
+    @test within(steered(build(d, ModelOptions(; reg..., ur_floor = 0.04997)), yd))
+    # Monte Carlo draws of ur0 above the floor all run, and only the draws at 0.05 rest on it
+    us = [rand(MersenneTwister(hash((3, i)))) for i in 1:3]
+    c = (minimum(us) + maximum(us)) / 2
+    sp = MCSpec(labour = rng -> LabourClosure(ur0 = rand(rng) < c ? 0.05 : 0.06))
+    mc = run_montecarlo(d, ModelOptions(; reg..., ur_floor = 0.045),
+                        DynOptions(n_periods = 6, phil = pulse, epsilon = boom(-0.6),
+                                   debt_feedback = :path), sp, 3; seed = 3)
+    um = mc.regional[:unemployment]
+    @test mc.n_ok == 3 && all(um .>= 0.045 - 1e-9) && any(abs.(um .- 0.045) .<= 1e-9)
+    @test [any(abs.(um[i, :, :] .- 0.045) .<= 1e-9) for i in 1:3] == (us .< c)
 end

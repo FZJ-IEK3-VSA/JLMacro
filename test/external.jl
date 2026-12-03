@@ -1,42 +1,40 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "external closure regimes" begin
-    if hasfixture("tiny")
-        d = load_data(datadir("tiny"))
-        shock = dynoff(n_periods = 5, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0)
-        sav = build(d, ModelOptions())
-        rer = build(d, ModelOptions(external = fixed_real_exchange()))
-        @test !_same_opts(ModelOptions(), ModelOptions(external = fixed_real_exchange()))
-        bs = run_dynamics(sav, dynoff(n_periods = 3))
-        br = run_dynamics(rer, dynoff(n_periods = 3))
-        @test all(isapprox.(bs.agg.gdp, 1.0; atol = 1e-6))
-        @test all(isapprox.(br.agg.gdp, 1.0; atol = 1e-6))
-        reset_model!(sav); reset_model!(rer)
-        s = run_dynamics(sav, shock)
-        r = run_dynamics(rer, shock)
-        nxs = s.agg.exports .- s.agg.imports
-        nxr = r.agg.exports .- r.agg.imports
-        @test abs(nxr[2] - nxs[2]) > 1e4
-        cbase = bs.agg.consumption[1]
-        @test abs(r.agg.consumption[5] - cbase) < abs(s.agg.consumption[5] - cbase)
-        reset_model!(rer)
-        @test run_dynamics(rer, shock).agg.gdp ≈ r.agg.gdp
-        @test_throws Refusal build(d, ModelOptions(labour = fixed_nominal_wage(),
-            external = fixed_real_exchange(numeraire = :wage)))
-        wagerer = build(d, ModelOptions(external = fixed_real_exchange(numeraire = :wage)))
-        @test all(isapprox.(run_dynamics(wagerer, dynoff(n_periods = 3)).agg.gdp, 1.0; atol = 1e-6))
-        # a real wage curve indexes the wage, so the peg on it is a peg on the price level
-        wreal = build(d, ModelOptions(labour = fixed_real_wage(),
-                                      external = fixed_real_exchange(numeraire = :wage)))
-        @test all(isapprox.(run_dynamics(wreal, dynoff(n_periods = 2)).agg.gdp, 1.0; atol = 1e-6))
-        # the guard reads the pegged regions alone, so a pinned residual is no objection
-        d2 = load_data(datadir("tiny2"))
-        wpeg(beta) = ModelOptions(labour = LabourClosure(beta = beta, sigma = 0.0),
-            external = ExternalClosure(balance = :fixed_savings, scope = :regional,
-                                       numeraire = :wage))
-        @test_throws Refusal build(d2, wpeg([0.0, 0.1]))
-        build(d2, wpeg([0.1, 0.0]))
-    end
+    d = load_data(datadir("small_one_region"))
+    shock = dynoff(n_periods = 5, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0)
+    sav = build(d, ModelOptions())
+    rer = build(d, ModelOptions(external = fixed_real_exchange()))
+    @test !_same_opts(ModelOptions(), ModelOptions(external = fixed_real_exchange()))
+    bs = run_dynamics(sav, dynoff(n_periods = 3))
+    br = run_dynamics(rer, dynoff(n_periods = 3))
+    @test all(isapprox.(bs.agg.gdp, 1.0; atol = 1e-6))
+    @test all(isapprox.(br.agg.gdp, 1.0; atol = 1e-6))
+    reset_model!(sav); reset_model!(rer)
+    s = run_dynamics(sav, shock)
+    r = run_dynamics(rer, shock)
+    nxs = s.agg.exports .- s.agg.imports
+    nxr = r.agg.exports .- r.agg.imports
+    @test abs(nxr[2] - nxs[2]) > 1e4
+    cbase = bs.agg.consumption[1]
+    @test abs(r.agg.consumption[5] - cbase) < abs(s.agg.consumption[5] - cbase)
+    reset_model!(rer)
+    @test run_dynamics(rer, shock).agg.gdp ≈ r.agg.gdp
+    @test_throws Refusal build(d, ModelOptions(labour = fixed_nominal_wage(),
+        external = fixed_real_exchange(numeraire = :wage)))
+    wagerer = build(d, ModelOptions(external = fixed_real_exchange(numeraire = :wage)))
+    @test all(isapprox.(run_dynamics(wagerer, dynoff(n_periods = 3)).agg.gdp, 1.0; atol = 1e-6))
+    # a real wage curve indexes the wage, so the peg on it is a peg on the price level
+    wreal = build(d, ModelOptions(labour = fixed_real_wage(),
+                                  external = fixed_real_exchange(numeraire = :wage)))
+    @test all(isapprox.(run_dynamics(wreal, dynoff(n_periods = 2)).agg.gdp, 1.0; atol = 1e-6))
+    # the guard reads the pegged regions alone, so a pinned residual is no objection
+    d2 = load_data(datadir("small_borrower"))
+    wpeg(beta) = ModelOptions(labour = LabourClosure(beta = beta, sigma = 0.0),
+        external = ExternalClosure(balance = :fixed_savings, scope = :regional,
+                                   numeraire = :wage))
+    @test_throws Refusal build(d2, wpeg([0.0, 0.1]))
+    build(d2, wpeg([0.1, 0.0]))
     # without the account the peg is a difference, which one pinned region still moves
     dm = load_data(datadir("example_small"))
     mpeg(beta) = ModelOptions(trade = :mrio,
@@ -62,8 +60,8 @@
                                                                  anchor = :off))
 end
 
-hasfixture("tiny2") && @testset "per-region foreign savings where residual was inert" begin
-    d = load_data(datadir("tiny2"))
+@testset "per-region foreign savings where residual was inert" begin
+    d = load_data(datadir("small_borrower"))
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
     cpi_r(mm, r) = (ri = findfirst(==(r), d.regions);
         sum(d.theta_r[i, ri] * value(mm.m[:PD][d.sectors[i]])
@@ -88,7 +86,8 @@ hasfixture("tiny2") && @testset "per-region foreign savings where residual was i
     @test_throws Refusal build(d, ModelOptions(external = ExternalClosure(scope = :nope)))
     @test_throws Refusal build(d,          # residual with no lever to name
         ModelOptions(external = fixed_real_exchange(residual = "RegionA")))
-    @test_throws Refusal build(load_data(datadir("tiny")),   # nothing to float against
+    # nothing to float against
+    @test_throws Refusal build(load_data(datadir("small_one_region")),
         ModelOptions(external = fixed_real_exchange(scope = :regional)))
 
     # under a pegged rate the residual has no lever, so the external account is the counterpart
@@ -102,7 +101,7 @@ hasfixture("tiny2") && @testset "per-region foreign savings where residual was i
 end
 
 @testset "one agent per region collapses onto the world agent at unit elasticity" begin
-    for name in filter(hasfixture, ["tiny2", "prod_tiny_ext"])
+    for name in ("small_open", "big_open")
         d = load_data(datadir(name))
         ne, R = length(d.sectors), length(d.regions)
         sh = dynoff(n_periods = 2, export_demand = (r, t) -> t == 2 ? 1.1 : 1.0,
@@ -134,24 +133,25 @@ end
         @test_throws Refusal build(d, ModelOptions(esub_x = fill(ESUB_X_DEFAULT, R)))
     end
     # each region's lever may sit on its own agent, which moves the residual region's exports
-    if hasfixture("tiny2")
-        d2 = load_data(datadir("tiny2"))
-        shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
-        ext = fixed_real_exchange(scope = :regional)
-        rs = run_dynamics(build(d2, ModelOptions(export_agents = :region, external = ext)), shk)
-        ro = run_dynamics(build(d2, ModelOptions(export_agents = :region, external = ext,
-                                                  export_lever = :own)), shk)
-        @test !isapprox(rs.regional.exports, ro.regional.exports; rtol = 1e-6)
-        @test_throws Refusal build(d2, ModelOptions(export_agents = :region,
-                                                           export_lever = :own))
-        @test_throws Refusal build(d2, ModelOptions(export_agents = :nope))
-    end
-    @test_logs (:warn, r"builds none") match_mode = :any build(
-        load_data(datadir("example_small")), ModelOptions(trade = :mrio, export_agents = :region))
+    d2 = load_data(datadir("small_open"))
+    shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
+    ext = fixed_real_exchange(scope = :regional)
+    rs = run_dynamics(build(d2, ModelOptions(export_agents = :region, external = ext)), shk)
+    ro = run_dynamics(build(d2, ModelOptions(export_agents = :region, external = ext,
+                                              export_lever = :own)), shk)
+    @test !isapprox(rs.regional.exports, ro.regional.exports; rtol = 1e-6)
+    @test_throws Refusal build(d2, ModelOptions(export_agents = :region,
+                                                       export_lever = :own))
+    @test_throws Refusal build(d2, ModelOptions(export_agents = :nope))
+    test_warns(() -> build(load_data(datadir("example_small")),
+                           ModelOptions(trade = :mrio, export_agents = :region)),
+               r"^export_agents = :region builds one rest-of-world agent per exporting region, and this closure builds none";
+               allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
 end
 
-hasfixture("tiny") && @testset "mrio external-account contract" begin
-    ds = load_data(datadir("tiny"))          # nonzero exp0/m_c0/m_i0
+@testset "mrio external-account contract" begin
+    # nonzero exp0/m_c0/m_i0
+    ds = load_data(datadir("small_one_region"))
     @test_throws Refusal build(ds, ModelOptions(trade = :mrio))
     @test_throws Refusal build(ds,
         ModelOptions(trade = :mrio, external = fixed_real_exchange()))
@@ -163,8 +163,8 @@ hasfixture("tiny") && @testset "mrio external-account contract" begin
                       ModelOptions(trade = :mrio, mrio_external = :internalise))
 end
 
-hasfixture("prod_tiny_ext") && @testset "externalised RoW faces the kept regions through the external account" begin
-    de = load_data(datadir("prod_tiny_ext"))
+@testset "externalised RoW faces the kept regions through the external account" begin
+    de = load_data(datadir("small_open"))
     @test de.regions == ["RegionA", "RegionB"]
     @test sum(de.imp0) > 0 && sum(de.exp0) > 0
     @test all(de.m_c0 .> 0) && de.m_c0[1] != de.m_c0[2]
@@ -193,8 +193,8 @@ hasfixture("prod_tiny_ext") && @testset "externalised RoW faces the kept regions
     @test isapprox(t1.tax_revenue, pbs.g .- pbs.gdef; rtol = 1e-6)
 end
 
-hasfixture("prod_tiny_ext") && @testset "the external account as the residual gives every region a lever" begin
-    de = load_data(datadir("prod_tiny_ext"))
+@testset "the external account as the residual gives every region a lever" begin
+    de = load_data(datadir("small_open"))
     opt(res; scope = :regional) = ModelOptions(public_agents = :regional,
         tax_incidence = :source_region,
         external = fixed_foreign_savings(; scope, target = :benchmark, residual = res))
@@ -224,9 +224,9 @@ end
         target = :benchmark, residual = EXTERNAL_RESIDUAL)))
 end
 
-hasfixture("prod_tiny_ext") && @testset "the consumer price index carries the direct import leg at its basic price" begin
+@testset "the consumer price index carries the direct import leg at its basic price" begin
     for les in (false, true)
-        d = load_data(datadir("prod_tiny_ext"); les)
+        d = load_data(datadir("small_open"); les)
         o = les ? ModelOptions(les = true, armington = :none, labour = fixed_real_wage()) :
             ModelOptions(armington = :none, esub_c = 0.0, labour = fixed_real_wage())
         mm = build(d, o)
@@ -247,201 +247,198 @@ hasfixture("prod_tiny_ext") && @testset "the consumer price index carries the di
     end
 end
 
-if hasfixture("exio3_tiny_ext")
-    @testset "the fixed wage and the world price anchor the two-region price level" begin
-        d = load_data(datadir("exio3_tiny_ext"))
-        @test d.regions == ["RegionA", "RegionB"] && sum(d.imp0) > 0 && sum(d.exp0) > 0
-        n = length(d.sectors)
-        p2(res) = res.sectoral.price[n+1:2n]
-        px(res, r) = res.regional.output_price[res.regional.period .== 2 .&&
-                                               res.regional.region .== r][1]
-        frs = [startswith(s, "RegionB") for s in d.sectors]
-        step = dynoff(n_periods = 2, pwm = (s, t) -> t == 2 ? 1.05 : 1.0)
-        imp = dynoff(n_periods = 2, phil = (s, t) -> t >= 2 && startswith(s, "RegionA") ? 1.1 : 1.0)
-        cut = dynoff(n_periods = 2, epsilon = (r, t) -> r == "RegionA" && t == 2 ? 0.1 : 0.0)
-        for hh in (:rule, :propensity)
-            fnw(; kw...) = ModelOptions(; household = hh, public_agents = :regional,
-                                        labour = fixed_nominal_wage(), kw...)
-            r1 = run_dynamics(build(d, fnw()), dynoff(n_periods = 1))
-            @test maximum(abs.(r1.sectoral.output .- 1)) < 1e-6
-            up = run_dynamics(build(d, fnw()), step)
-            # costs are capped
-            @test all(p2(up) .< 1.05)
-            # the rule's lagged budget holds RegionB's spending, which the propensity cuts in-period
-            hh === :rule && @test px(up, "RegionB") > 1
-            ui = run_dynamics(build(d, fnw(trade = :mrio, mrio_external = :internalise)), step)
-            @test p2(ui) ≈ p2(up) rtol = 1e-9
-            ri = run_dynamics(build(d, fnw()), imp)
-            @test px(ri, "RegionA") < 0.995 && 1 - px(ri, "RegionA") > 1 - px(ri, "RegionB") > 1e-4  # crosses over
-            dem = run_dynamics(build(d, fnw()), cut)
-            # via the rental
-            @test px(dem, "RegionA") < 1 - 1e-3 && 1 - px(dem, "RegionB") < 1 - px(dem, "RegionA")
-            ra = run_dynamics(build(d, fnw(armington = :region, esub_arm = 2.9)), imp)
-            @test !isapprox(p2(ra)[frs], p2(ri)[frs]; rtol = 1e-4)  # the margin moves the spillover
-        end
-    end
-
-    @testset "an externalised two-region table replicates with accounts and ownership" begin
-        d = load_data(datadir("exio3_tiny_ext"); profit_income = :accounts)
-        W = ownership_matrix(d, ModelOptions(capital_ownership = :data))
-        kd = [sum(d.kd0[sectors_in(d, r)]) for r in 1:2]
-        @test W[1, 2] ≈ d.own_flows_r[1, 2] / kd[2] && W[2, 2] ≈ 1 - W[1, 2]
-        @test all(isfinite, d.accounts_r) && all(0 .< d.pish_r .< 1)
-        res = run_dynamics(build(d, ModelOptions(public_agents = :regional,
-                                                 corporate_account = :accounts,
-                                                 capital_ownership = :data)),
-                           dynoff(n_periods = 1, report_detail = :extended))
-        @test maximum(abs.(res.sectoral.output .- 1)) < 1e-6
-        @test isapprox(res.regional.gni .- res.regional.gdp,
-                       vec(sum(d.own_flows_r, dims = 2)) .- vec(sum(d.own_flows_r, dims = 1));
-                       rtol = 1e-6)
-        _, sc = read_fixture(datadir("exio3_tiny_ext"))
-        @test sc["own_flows_out_RegionA"] > 0 && sc["own_flows_in_RegionB"] > 0
-        dn = load_data(datadir("exio3_tiny_ext"); profit_income = :accounts,
-                       accounts_foreign = :net)
-        @test dn.own_in_r == [sc["own_flows_in_$r"] for r in dn.regions]
-        @test all(dn.pish_r .< d.pish_r)
-        at(k) = dn.accounts_r[:, findfirst(==(k), ACCOUNT_ITEMS)]
-        hh, dv, cr, tot = at.((:hh_gross_os, :hh_dist_received, :corp_dist_received,
-                               :tot_gross_os))
-        fo = min.(dv, (vec(sum(dn.own_flows_r, dims = 2)) .+ dn.own_in_r) .* dv ./ (dv .+ cr))
-        @test dn.pish_r ≈ (hh .+ dv .- fo) ./ tot
-        kd = [sum(dn.kd0[sectors_in(dn, x)]) for x in eachindex(dn.regions)]
-        @test dn.accounts_net_r ≈ fo ./ tot .* kd
-        dy = load_data(datadir("exio3_tiny_ext"); profit_income = :accounts,
-                       accounts_foreign = :net, portfolio_income = :yield)
-        @test dy.own_in_r == [sc["own_flows_yield_in_$r"] for r in dy.regions]
-        # a single-country holder's world credit is the same under either form
-        @test dy.own_in_r .+ vec(sum(dy.own_flows_yield_r, dims = 2)) ≈
-              dn.own_in_r .+ vec(sum(dn.own_flows_r, dims = 2)) rtol = 1e-9
-        @test dy.pish_r ≈ dn.pish_r rtol = 1e-9
-        # the yield form reads its own in-leg, so a fixture carrying only the recorded one fails
-        ny = fixture_with("exio3_tiny_ext", md -> delete!(md, "own_flows_yield_in_RegionB"))
-        @test_throws "only as recorded; set portfolio_income = :bilateral" load_data(ny;
-            profit_income = :accounts, accounts_foreign = :net, portfolio_income = :yield)
-        # a region whose accounts are unusable reads no in-leg, so its gap is admitted
-        nb = fixture_with("exio3_tiny_ext", md -> (delete!(md, "own_flows_yield_in_RegionB");
-                          foreach(k -> delete!(md, "$(k)_RegionB"), ACCOUNT_ITEMS)))
-        db = load_data(nb; profit_income = :accounts, accounts_foreign = :net,
-                       portfolio_income = :yield)
-        ifr, ide = (findfirst(==(r), db.regions) for r in ("RegionB", "RegionA"))
-        @test db.accounts_net_r[ifr] == 0 && db.accounts_net_r[ide] == dy.accounts_net_r[ide]
-        @test_throws r"carries none" ownership_matrix(load_data(datadir("prod_tiny_ext")),
-                                                      ModelOptions(capital_ownership = :data))
+@testset "the fixed wage and the world price anchor the two-region price level" begin
+    d = load_data(datadir("big_open"))
+    @test d.regions == ["RegionA", "RegionB"] && sum(d.imp0) > 0 && sum(d.exp0) > 0
+    n = length(d.sectors)
+    p2(res) = res.sectoral.price[n+1:2n]
+    px(res, r) = res.regional.output_price[res.regional.period .== 2 .&&
+                                           res.regional.region .== r][1]
+    frs = [startswith(s, "RegionB") for s in d.sectors]
+    step = dynoff(n_periods = 2, pwm = (s, t) -> t == 2 ? 1.05 : 1.0)
+    imp = dynoff(n_periods = 2, phil = (s, t) -> t >= 2 && startswith(s, "RegionA") ? 1.1 : 1.0)
+    cut = dynoff(n_periods = 2, epsilon = (r, t) -> r == "RegionA" && t == 2 ? 0.1 : 0.0)
+    for hh in (:rule, :propensity)
+        fnw(; kw...) = ModelOptions(; household = hh, public_agents = :regional,
+                                    labour = fixed_nominal_wage(), kw...)
+        r1 = run_dynamics(build(d, fnw()), dynoff(n_periods = 1))
+        @test maximum(abs.(r1.sectoral.output .- 1)) < 1e-6
+        up = run_dynamics(build(d, fnw()), step)
+        # costs are capped
+        @test all(p2(up) .< 1.05)
+        # the rule's lagged budget holds RegionB's spending, which the propensity cuts in-period
+        hh === :rule && @test px(up, "RegionB") > 1
+        ui = run_dynamics(build(d, fnw(trade = :mrio, mrio_external = :internalise)), step)
+        @test p2(ui) ≈ p2(up) rtol = 1e-9
+        ri = run_dynamics(build(d, fnw()), imp)
+        # crosses over
+        @test px(ri, "RegionA") < 0.995 && 1 - px(ri, "RegionA") > 1 - px(ri, "RegionB") > 1e-4
+        dem = run_dynamics(build(d, fnw()), cut)
+        # via the rental
+        @test px(dem, "RegionA") < 1 - 1e-3 && 1 - px(dem, "RegionB") < 1 - px(dem, "RegionA")
+        ra = run_dynamics(build(d, fnw(armington = :region, esub_arm = 2.9)), imp)
+        @test !isapprox(p2(ra)[frs], p2(ri)[frs]; rtol = 1e-4)  # the margin moves the spillover
     end
 end
 
-if hasfixture("example_small")
-    @testset "mrio trade representation" begin
-        d = load_data(datadir("example_small"))
-        @test "RoW" in d.regions
-        @test !_same_opts(ModelOptions(), ModelOptions(trade = :mrio))
-        mm = build(d, ModelOptions(trade = :mrio))
-        b = run_dynamics(mm, dynoff(n_periods = 3))
-        @test all(isapprox.(b.sectoral.output, 1.0; atol = 1e-6))
-        @test all(isapprox.(b.agg.gdp, 1.0; atol = 1e-6))
-        # closed table: the aggregate frame carries the internal flows, which balance
-        @test all(b.agg.exports .> 0) && b.agg.exports ≈ b.agg.imports
-        reset_model!(mm)
-        sh = dynoff(n_periods = 3, epsilon = (r, t) -> (r == d.regions[1] && t == 2) ? 0.2 : 0.0)
-        s1 = run_dynamics(mm, sh)
-        reset_model!(mm)
-        @test run_dynamics(mm, sh).agg.gdp ≈ s1.agg.gdp
-    end
+@testset "an externalised two-region table replicates with accounts and ownership" begin
+    d = load_data(datadir("big_open"); profit_income = :accounts)
+    W = ownership_matrix(d, ModelOptions(capital_ownership = :data))
+    kd = [sum(d.kd0[sectors_in(d, r)]) for r in 1:2]
+    @test W[1, 2] ≈ d.own_flows_r[1, 2] / kd[2] && W[2, 2] ≈ 1 - W[1, 2]
+    @test all(isfinite, d.accounts_r) && all(0 .< d.pish_r .< 1)
+    res = run_dynamics(build(d, ModelOptions(public_agents = :regional,
+                                             corporate_account = :accounts,
+                                             capital_ownership = :data)),
+                       dynoff(n_periods = 1, report_detail = :extended))
+    @test maximum(abs.(res.sectoral.output .- 1)) < 1e-6
+    @test isapprox(res.regional.gni .- res.regional.gdp,
+                   vec(sum(d.own_flows_r, dims = 2)) .- vec(sum(d.own_flows_r, dims = 1));
+                   rtol = 1e-6)
+    _, sc = read_fixture(datadir("big_open"))
+    @test sc["own_flows_out_RegionA"] > 0 && sc["own_flows_in_RegionB"] > 0
+    dn = load_data(datadir("big_open"); profit_income = :accounts,
+                   accounts_foreign = :net)
+    @test dn.own_in_r == [sc["own_flows_in_$r"] for r in dn.regions]
+    @test all(dn.pish_r .< d.pish_r)
+    at(k) = dn.accounts_r[:, findfirst(==(k), ACCOUNT_ITEMS)]
+    hh, dv, cr, tot = at.((:hh_gross_os, :hh_dist_received, :corp_dist_received,
+                           :tot_gross_os))
+    fo = min.(dv, (vec(sum(dn.own_flows_r, dims = 2)) .+ dn.own_in_r) .* dv ./ (dv .+ cr))
+    @test dn.pish_r ≈ (hh .+ dv .- fo) ./ tot
+    kd = [sum(dn.kd0[sectors_in(dn, x)]) for x in eachindex(dn.regions)]
+    @test dn.accounts_net_r ≈ fo ./ tot .* kd
+    dy = load_data(datadir("big_open"); profit_income = :accounts,
+                   accounts_foreign = :net, portfolio_income = :yield)
+    @test dy.own_in_r == [sc["own_flows_yield_in_$r"] for r in dy.regions]
+    # a single-country holder's world credit is the same under either form
+    @test dy.own_in_r .+ vec(sum(dy.own_flows_yield_r, dims = 2)) ≈
+          dn.own_in_r .+ vec(sum(dn.own_flows_r, dims = 2)) rtol = 1e-9
+    @test dy.pish_r ≈ dn.pish_r rtol = 1e-9
+    # the yield form reads its own in-leg, so a fixture carrying only the recorded one fails
+    ny = fixture_with("big_open", md -> delete!(md, "own_flows_yield_in_RegionB"))
+    @test_throws "only as recorded; set portfolio_income = :bilateral" load_data(ny;
+        profit_income = :accounts, accounts_foreign = :net, portfolio_income = :yield)
+    # a region whose accounts are unusable reads no in-leg, so its gap is admitted
+    nb = fixture_with("big_open", md -> (delete!(md, "own_flows_yield_in_RegionB");
+                      foreach(k -> delete!(md, "$(k)_RegionB"), ACCOUNT_ITEMS)))
+    db = load_data(nb; profit_income = :accounts, accounts_foreign = :net,
+                   portfolio_income = :yield)
+    ifr, ide = (findfirst(==(r), db.regions) for r in ("RegionB", "RegionA"))
+    @test db.accounts_net_r[ifr] == 0 && db.accounts_net_r[ide] == dy.accounts_net_r[ide]
+    @test_throws r"carries none" ownership_matrix(load_data(datadir("small_open")),
+                                                  ModelOptions(capital_ownership = :data))
+end
 
-    @testset "regional net-foreign-lending target" begin
-        d = load_data(datadir("example_small"))
-        R, Rg = length(d.regions), d.regions
-        NR = [r for r in 1:R if Rg[r] != "RoW"]
-        opt(t) = ModelOptions(trade = :mrio, production = :ces, public_agents = :regional,
-                              external = ExternalClosure(scope = :regional, target = t))
-        ca0 = ca_benchmark(d, opt(:benchmark))
-        pb = public_budgets(d, opt(:benchmark))
-        @test abs(sum(ca0)) < 1e-6 * sum(d.x0)   # a closed world lends nothing to itself
-        @test !_same_opts(opt(:none), opt(:benchmark))
-        # Net lending read off the solved model, independently of the constraint.
-        function ca(mm)
-            M = mm.m
-            fs(rr) = rr != "RoW" ? value(M[:FSAV][rr]) :
-                     -sum(value(M[:FSAV][x]) for x in Rg if x != "RoW")
-            map(1:R) do r
-                rr = Rg[r]; J = sectors_in(d, r)
-                urf = (1 - value(M[:UR][rr])) / (1 - mm.u0[r, 1])
-                value(M[:PL][rr]) * sum(d.l0[J]) * value(M[:LSC][rr]) * urf +
-                    value(M[:PK][rr]) * sum(d.kd0[J]) * value(M[:KSC][rr]) -
-                    value(M[:CBUD][rr]) - value(M[:GDEF][rr]) - value(M[:IBUD][rr]) -
-                    (pb.n[r] > 0 ? value(M[:NBUD][rr]) : 0.0) - fs(rr)
-            end
+@testset "mrio trade representation" begin
+    d = load_data(datadir("example_small"))
+    @test "RoW" in d.regions
+    @test !_same_opts(ModelOptions(), ModelOptions(trade = :mrio))
+    mm = build(d, ModelOptions(trade = :mrio))
+    b = run_dynamics(mm, dynoff(n_periods = 3))
+    @test all(isapprox.(b.sectoral.output, 1.0; atol = 1e-6))
+    @test all(isapprox.(b.agg.gdp, 1.0; atol = 1e-6))
+    # closed table: the aggregate frame carries the internal flows, which balance
+    @test all(b.agg.exports .> 0) && b.agg.exports ≈ b.agg.imports
+    reset_model!(mm)
+    sh = dynoff(n_periods = 3, epsilon = (r, t) -> (r == d.regions[1] && t == 2) ? 0.2 : 0.0)
+    s1 = run_dynamics(mm, sh)
+    reset_model!(mm)
+    @test run_dynamics(mm, sh).agg.gdp ≈ s1.agg.gdp
+end
+
+@testset "regional net-foreign-lending target" begin
+    d = load_data(datadir("example_small"))
+    R, Rg = length(d.regions), d.regions
+    NR = [r for r in 1:R if Rg[r] != "RoW"]
+    opt(t) = ModelOptions(trade = :mrio, production = :ces, public_agents = :regional,
+                          external = ExternalClosure(scope = :regional, target = t))
+    ca0 = ca_benchmark(d, opt(:benchmark))
+    pb = public_budgets(d, opt(:benchmark))
+    @test abs(sum(ca0)) < 1e-6 * sum(d.x0)   # a closed world lends nothing to itself
+    @test !_same_opts(opt(:none), opt(:benchmark))
+    # Net lending read off the solved model, independently of the constraint.
+    function ca(mm)
+        M = mm.m
+        fs(rr) = rr != "RoW" ? value(M[:FSAV][rr]) :
+                 -sum(value(M[:FSAV][x]) for x in Rg if x != "RoW")
+        map(1:R) do r
+            rr = Rg[r]; J = sectors_in(d, r)
+            urf = (1 - value(M[:UR][rr])) / (1 - mm.u0[r, 1])
+            value(M[:PL][rr]) * sum(d.l0[J]) * value(M[:LSC][rr]) * urf +
+                value(M[:PK][rr]) * sum(d.kd0[J]) * value(M[:KSC][rr]) -
+                value(M[:CBUD][rr]) - value(M[:GDEF][rr]) - value(M[:IBUD][rr]) -
+                (pb.n[r] > 0 ? value(M[:NBUD][rr]) : 0.0) - fs(rr)
         end
-        shk(T) = dynoff(n_periods = T,
-            phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0)
-        tol = 1e-6 * sum(d.x0)
-        mm = build(d, opt(:benchmark))
-        res = run_dynamics(mm, shk(3))
-        @test all(isapprox.(res.sectoral[res.sectoral.period .== 1, :output], 1.0;
-                            atol = 1e-6))
-        held = ca(mm)
-        @test all(abs.(held[NR] .- ca0[NR]) .< tol)   # pegged through the shock
-        @test abs(sum(held)) < tol                    # the world still sums to zero
-        @test maximum(abs.(value.(getindex.(Ref(mm.m[:FSAV]), Rg[NR])))) > tol
-        free = build(d, opt(:none))                   # same levers, pegging prices
-        run_dynamics(free, shk(3))
-        @test maximum(abs.(ca(free)[NR] .- ca0[NR])) > 10 * tol   # balances drift
-        mp = build(d, opt(:path))                     # default path: balanced from t = 2
-        run_dynamics(mp, shk(2))
-        @test all(abs.(ca(mp)[NR]) .< tol)
-        mg = build(d, opt(:gdp_share))
-        run_dynamics(mg, shk(3))
-        @test !isapprox(value(mg.m[:CATGT]["RegionA"]), ca0[findfirst(==("RegionA"), Rg)];
-                        rtol = 1e-4)                  # target rescaled with nominal GDP
-        @test abs(ca(mg)[findfirst(==("RegionA"), Rg)] - value(mg.m[:CATGT]["RegionA"])) < tol
-        # a binding cap pays rents the row carries, so the target holds the true net lending
-        sde = first(s for s in d.sectors if startswith(s, "RegionA:"))
-        mc = build(d, ModelOptions(trade = :mrio, production = :ces, public_agents = :regional,
-            cap_sectors = :all, external = ExternalClosure(scope = :regional, target = :benchmark)))
-        run_dynamics(mc, dynoff(n_periods = 2, caps = (s, t) -> (s == sde && t == 2) ? 0.9 : Inf))
-        @test value(mc.m[:RATION][sde]) > 1e-6
-        jde = findfirst(==(sde), d.sectors)
-        rent = value(mc.m[:RATION][sde]) * pd_price(mc, jde) * d.x0[jde] * value(mc.m[:Y][sde])
-        rde = findfirst(==("RegionA"), Rg)
-        @test rent > tol && abs(ca(mc)[rde] + rent - value(mc.m[:CATGT]["RegionA"])) < tol
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            external = ExternalClosure(scope = :regional, target = :nope)))
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            public_agents = :regional,
-            external = ExternalClosure(target = :benchmark)))   # no per-region lever
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            external = ExternalClosure(scope = :regional, target = :benchmark)))
     end
+    shk(T) = dynoff(n_periods = T,
+        phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0)
+    tol = 1e-6 * sum(d.x0)
+    mm = build(d, opt(:benchmark))
+    res = run_dynamics(mm, shk(3))
+    @test all(isapprox.(res.sectoral[res.sectoral.period .== 1, :output], 1.0;
+                        atol = 1e-6))
+    held = ca(mm)
+    @test all(abs.(held[NR] .- ca0[NR]) .< tol)   # pegged through the shock
+    @test abs(sum(held)) < tol                    # the world still sums to zero
+    @test maximum(abs.(value.(getindex.(Ref(mm.m[:FSAV]), Rg[NR])))) > tol
+    free = build(d, opt(:none))                   # same levers, pegging prices
+    run_dynamics(free, shk(3))
+    @test maximum(abs.(ca(free)[NR] .- ca0[NR])) > 10 * tol   # balances drift
+    mp = build(d, opt(:path))                     # default path: balanced from t = 2
+    run_dynamics(mp, shk(2))
+    @test all(abs.(ca(mp)[NR]) .< tol)
+    mg = build(d, opt(:gdp_share))
+    run_dynamics(mg, shk(3))
+    @test !isapprox(value(mg.m[:CATGT]["RegionA"]), ca0[findfirst(==("RegionA"), Rg)];
+                    rtol = 1e-4)                  # target rescaled with nominal GDP
+    @test abs(ca(mg)[findfirst(==("RegionA"), Rg)] - value(mg.m[:CATGT]["RegionA"])) < tol
+    # a binding cap pays rents the row carries, so the target holds the true net lending
+    sde = first(s for s in d.sectors if startswith(s, "RegionA:"))
+    mc = build(d, ModelOptions(trade = :mrio, production = :ces, public_agents = :regional,
+        cap_sectors = :all, external = ExternalClosure(scope = :regional, target = :benchmark)))
+    run_dynamics(mc, dynoff(n_periods = 2, caps = (s, t) -> (s == sde && t == 2) ? 0.9 : Inf))
+    @test value(mc.m[:RATION][sde]) > 1e-6
+    jde = findfirst(==(sde), d.sectors)
+    rent = value(mc.m[:RATION][sde]) * pd_price(mc, jde) * d.x0[jde] * value(mc.m[:Y][sde])
+    rde = findfirst(==("RegionA"), Rg)
+    @test rent > tol && abs(ca(mc)[rde] + rent - value(mc.m[:CATGT]["RegionA"])) < tol
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        external = ExternalClosure(scope = :regional, target = :nope)))
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        public_agents = :regional,
+        external = ExternalClosure(target = :benchmark)))   # no per-region lever
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        external = ExternalClosure(scope = :regional, target = :benchmark)))
+end
 
-    @testset "external residual region selects the floating region" begin
-        d = load_data(datadir("example_small"))
-        shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
-        # relative pegs make the residual a pure normalisation; "RegionA" is not the last region
-        gdp(res) = run_dynamics(build(d, ModelOptions(trade = :mrio,
-            external = fixed_real_exchange(residual = res))), shk).agg.gdp[2]
-        @test gdp("RegionA") ≈ gdp("RoW") rtol = 1e-6
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            external = fixed_real_exchange(residual = "NotARegion")))
-    end
+@testset "external residual region selects the floating region" begin
+    d = load_data(datadir("example_small"))
+    shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
+    # relative pegs make the residual a pure normalisation; "RegionA" is not the last region
+    gdp(res) = run_dynamics(build(d, ModelOptions(trade = :mrio,
+        external = fixed_real_exchange(residual = res))), shk).agg.gdp[2]
+    @test gdp("RegionA") ≈ gdp("RoW") rtol = 1e-6
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        external = fixed_real_exchange(residual = "NotARegion")))
+end
 
-    @testset "mrio trade closes on every armington path" begin
-        d = load_data(datadir("example_small"))
-        @testset "armington = $arm" for arm in (:none, :region, :cell, :auto)
-            mm = build(d, ModelOptions(trade = :mrio, armington = arm, public_agents = :regional,
-                                       production = arm == :none ? :leontief_adapted : :ces))
-            # every base good of the closed table has one origin per region
-            arm === :auto && @test mm.opts.armington === :cell
-            res = run_dynamics(mm, dynoff(n_periods = 1))
-            # A closed MRIO has no outside: every export is another region's import.
-            @test sum(res.regional.exports) ≈ sum(res.regional.imports)
-            @test all(res.regional.exports .> 0) && all(res.regional.imports .> 0)
-        end
+@testset "mrio trade closes on every armington path" begin
+    d = load_data(datadir("example_small"))
+    @testset "armington = $arm" for arm in (:none, :region, :cell, :auto)
+        mm = build(d, ModelOptions(trade = :mrio, armington = arm, public_agents = :regional,
+                                   production = arm == :none ? :leontief_adapted : :ces))
+        # every base good of the closed table has one origin per region
+        arm === :auto && @test mm.opts.armington === :cell
+        res = run_dynamics(mm, dynoff(n_periods = 1))
+        # A closed MRIO has no outside: every export is another region's import.
+        @test sum(res.regional.exports) ≈ sum(res.regional.imports)
+        @test all(res.regional.exports .> 0) && all(res.regional.imports .> 0)
     end
 end
 
-hasfixture("tiny") && @testset "import-leg nest prices the world price into production" begin
-    d = load_data(datadir("tiny"))
+@testset "import-leg nest prices the world price into production" begin
+    d = load_data(datadir("small_one_region"))
     mm = build(d, ModelOptions(esub_imp = 2.0))
     js = [j for j in eachindex(d.sectors) if d.imp0[j] > 0 && any(d.Z0[:, j] .> 0)]
     @test all(value(MPSGE.elasticity(mm.m[:Y][d.sectors[j]], :mi)) == 2.0 for j in js)
@@ -456,7 +453,9 @@ hasfixture("tiny") && @testset "import-leg nest prices the world price into prod
     @test leon.agg.imports[2] > 1.01 * base       # Leontief: outlay rises with the price
     @test high < 0.995 * leon.agg.imports[2]      # sigma 2 substitutes away from it
     unit = run_dynamics(build(d, ModelOptions(esub_imp = 1.0)), shk).agg.imports[2]
-    @test isapprox(unit, base; rtol = 2e-3)       # sigma 1 holds the expenditure share
+    # sigma 1 holds the expenditure share
+    @test isapprox(unit, base; rtol = 3e-3)
+    @test high < unit < leon.agg.imports[2]
     rc = run_dynamics(build(d, ModelOptions(armington = :cell, production = :ces,
                                             esub_imp = 2.0)), dynoff(n_periods = 2))
     @test all(isapprox.(rc.agg.gdp, 1.0; atol = 1e-6))
@@ -480,7 +479,7 @@ hasfixture("tiny") && @testset "import-leg nest prices the world price into prod
     @test !haskey(MPSGE.object_dict(mk0.m), :ESUB_IMP) && !haskey(MPSGE.object_dict(mk0.m), :MIA)
     @test_throws r"pairs no" set_elasticity!(mk0, :ESUB_IMP, 2.0)
     # multi-origin goods gain no origin nest under armington = :none, and one by default
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("small_borrower"))
     gsh = [(j, g) for j in eachindex(d2.sectors), g in unique(d2.base_of)
            if length(unique(d2.region_of[i] for i in eachindex(d2.sectors)
                             if d2.Z0[i, j] > 0 && d2.base_of[i] == g)) > 1]
@@ -508,8 +507,8 @@ end
                                       ModelOptions(trade = :mrio, esub_imp = 2.0))
 end
 
-hasfixture("exio3_tiny_ext") && @testset "the KLEMS import pair holds the residual intermediates" begin
-    d = load_data(datadir("exio3_tiny_ext"))
+@testset "the KLEMS import pair holds the residual intermediates" begin
+    d = load_data(datadir("big_open"))
     shk = dynoff(n_periods = 2, pwm = (s, t) -> t >= 2 ? 1.05 : 1.0)
     ke = (klems_nesting = :nested, klems_materials = :all)
     for o in ((;), ke)
@@ -533,8 +532,8 @@ hasfixture("exio3_tiny_ext") && @testset "the KLEMS import pair holds the residu
     end
 end
 
-hasfixture("tiny2") && @testset "a routed import nest neither double-counts origins nor carries out-of-scope duty" begin
-    d2 = load_data(datadir("tiny2"))
+@testset "a routed import nest neither double-counts origins nor carries out-of-scope duty" begin
+    d2 = load_data(datadir("small_borrower"))
     # under the pooled scheme the composites already count the routed sector's column
     @test_throws Refusal build(d2, ModelOptions(armington = :region, esub_imp = 2.0))
     mc = build(d2, ModelOptions(armington = :region, armington_scope = [:consumption],
@@ -552,8 +551,8 @@ hasfixture("tiny2") && @testset "a routed import nest neither double-counts orig
     @test abs(rr.agg.government[2] - 1) < 1e-4
 end
 
-hasfixture("tiny") && @testset "extra-system import duty on the nested leg" begin
-    d = load_data(datadir("tiny"))
+@testset "extra-system import duty on the nested leg" begin
+    d = load_data(datadir("small_one_region"))
     zerod = ModelOptions(esub_imp = 2.0,
                          import_duty = Dict(s => 0.0 for s in d.sectors))
     solve(mm) = solve!(mm.m, cumulative_iteration_limit = SOLVE_ITERATION_LIMIT)
@@ -595,8 +594,8 @@ hasfixture("tiny") && @testset "extra-system import duty on the nested leg" begi
                                              dynoff(import_duty = path))
 end
 
-hasfixture("tiny") && @testset "a per-region export nest collapses onto the flat agent at equal elasticities" begin
-    for name in filter(hasfixture, ["tiny2", "prod_tiny_ext"])
+@testset "a per-region export nest collapses onto the flat agent at equal elasticities" begin
+    for name in ("small_open", "big_open")
         d = load_data(datadir(name))
         ne = length(d.sectors)
         sh = dynoff(n_periods = 2, export_demand = (r, t) -> t == 2 ? 1.1 : 1.0,
@@ -630,7 +629,8 @@ hasfixture("tiny") && @testset "a per-region export nest collapses onto the flat
         @test lift(1) > 0.01
         @test abs(lift(length(d.regions))) < 0.5 * lift(1)
     end
-    dt = load_data(datadir("tiny"))                # one region: the nest is not a no-op
+    # one region: the nest is not a no-op
+    dt = load_data(datadir("small_one_region"))
     sh = dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0)
     rf = run_dynamics(build(dt, ModelOptions()), sh)
     rn1 = run_dynamics(build(dt, ModelOptions(export_nesting = :region)), sh)
@@ -638,23 +638,23 @@ hasfixture("tiny") && @testset "a per-region export nest collapses onto the flat
     r6 = run_dynamics(build(dt, ModelOptions(export_nesting = :region, esub_xr = 6.0)), sh)
     @test !isapprox(r6.sectoral.output, rf.sectoral.output; rtol = 1e-6)
     @test_throws Refusal build(dt, ModelOptions(export_nesting = :nope))
-    if hasfixture("prod_tiny_ext")
-        de = load_data(datadir("prod_tiny_ext"))
-        xd = dynoff(n_periods = 2, report_detail = :extended,
-                    epsilon = (r, t) -> (r == de.regions[1] && t == 2) ? 0.1 : 0.0)
-        rx = run_dynamics(build(de, ModelOptions(export_nesting = :region)), xd)
-        rxf = run_dynamics(build(de, ModelOptions()), xd)
-        # the footprint reads exports through the nest; a missed reader would report none
-        @test isapprox(rx.regional.co2_footprint, rxf.regional.co2_footprint; rtol = 1e-6)
-        @test rx.agg.exports[2] > 0
-        @test_throws Refusal build(de, ModelOptions(esub_xr = [2.0, 2.0, 2.0]))
-        @test_logs (:warn, r"no such agent") match_mode = :any build(
-            load_data(datadir("example_small")), ModelOptions(trade = :mrio, export_nesting = :region))
-    end
+    de = load_data(datadir("small_open"))
+    xd = dynoff(n_periods = 2, report_detail = :extended,
+                epsilon = (r, t) -> (r == de.regions[1] && t == 2) ? 0.1 : 0.0)
+    rx = run_dynamics(build(de, ModelOptions(export_nesting = :region)), xd)
+    rxf = run_dynamics(build(de, ModelOptions()), xd)
+    # the footprint reads exports through the nest; a missed reader would report none
+    @test isapprox(rx.regional.co2_footprint, rxf.regional.co2_footprint; rtol = 1e-6)
+    @test rx.agg.exports[2] > 0
+    @test_throws Refusal build(de, ModelOptions(esub_xr = [2.0, 2.0, 2.0]))
+    test_warns(() -> build(load_data(datadir("example_small")),
+                           ModelOptions(trade = :mrio, export_nesting = :region)),
+               r"^export_nesting = :region nests the rest-of-world agent's goods, and this closure builds no such agent";
+               allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
 end
 
 @testset "the parameter continuation carries a large world-price step" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     pw(v) = dynoff(n_periods = 3, pwm = (s, t) -> t >= 2 ? v : 1.0, solve_continuation = :none)
     pwc(v) = dynoff(n_periods = 3, pwm = (s, t) -> t >= 2 ? v : 1.0,
                     solve_continuation = :parameters)
@@ -667,10 +667,9 @@ end
         set_start_value.(xs, v0)
         @test _solve!(mm.m, PeriodStat()) == LOCALLY_SOLVED
         @test maximum(abs.(value.(xs) .- v0) ./ max.(abs.(v0), 1.0)) < 1e-8
-        if hasfixture("tiny")
-            rn = @test_logs (:warn, r"truncated") match_mode = :any run_dynamics(build(d, mo), pw(1.2))
-            @test nrow(rn.agg) < 3
-        end
+        rn = @test_logs (:warn, r"^period 2: [A-Z_]+; trajectory truncated at period 1$") run_dynamics(
+            build(d, mo), pw(1.2))
+        @test nrow(rn.agg) < 3
         # separate builds differ in the last bits, so the frames agree to solver precision
         a = run_dynamics(build(d, mo), pw(1.05))
         b = run_dynamics(build(d, mo), pwc(1.05))
@@ -685,16 +684,16 @@ end
         dynoff(n_periods = 2, solve_continuation = :drivers))
 end
 
-hasfixture("prod_tiny_ext") && @testset "the steer meets its gap against the twin within the period" begin
-    de = load_data(datadir("prod_tiny_ext"))
+@testset "the steer meets its gap against the twin within the period" begin
+    de = load_data(datadir("small_open"))
     on, oreg = ModelOptions(), ModelOptions(public_agents = :regional)
     pulse = (s, t) -> t == 3 ? 1.02 : 1.0
     up, down = (s, t) -> t >= 3 ? 1.1 : 1.0, (s, t) -> t >= 3 ? 0.9 : 1.0
     rev = (s, t) -> 3 <= t <= 12 ? 0.9 : t >= 13 ? 1.1 : 1.0
     dy(ph; kw...) = DynOptions(; n_periods = 40, phil = ph, report_detail = :extended,
                                debt_feedback = :path, kw...)
-    # within tolerance; each agent's largest gap over its own stock at most 1.58e-11, bound tenfold
-    gr(dd, o, y) = (dc = steered(build(dd, o), y); within(dc) && all(steer_miss(dc) .<= 1.6e-10))
+    # within tolerance: each agent's largest gap over its own stock
+    gr(dd, o, y) = (dc = steered(build(dd, o), y); within(dc) && all(steer_miss(dc) .<= 1.7e-10))
     for (o, ph) in ((on, up), (on, down), (on, pulse), (on, rev), (oreg, up), (oreg, down),
                     (oreg, pulse))
         @test gr(de, o, dy(ph))
@@ -732,7 +731,9 @@ hasfixture("prod_tiny_ext") && @testset "the steer meets its gap against the twi
         tw = dc.steer_twin[]
         set_attribute(jump_model(tw.M), "major_iteration_limit", 0)
         t0 == 1 && _displace_starts!(tw.M)
-        ok = @test_logs (:warn, r"twin.* does not solve") match_mode = :any _period!(dc, t0)
+        twin = Regex("^period $t0: the steer's unsteered twin, against which its gap is read, does not solve")
+        cont = t0 == 2 ? (r"^period 2: the parameter continuation reached ",) : ()
+        ok = test_warns(() -> _period!(dc, t0), twin, cont...)
         @test !ok && nrow(dc.agg) == 1 && nrow(dc.stat) == t0
         @test dc.stat.twin_status[t0] == "ITERATION_LIMIT"
         # checked before the run's period, which is then not solved

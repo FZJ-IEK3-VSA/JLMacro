@@ -155,8 +155,8 @@ end
     @test maximum(value(m6.m[:CTAX][s]) for s in de.sectors) > 0
     @test_throws Refusal run_dynamics(build(de, ModelOptions(trade = :mrio)),
         dynoff(n_periods = 2, ets_cap = t -> cap0))
-    dt = load_data(datadir("tiny"))
-    hasfixture("tiny") && @test_throws Refusal build(dt, ModelOptions(carbon = :ets))  # no co2
+    dt = load_data(datadir("small_one_region"))
+    @test_throws Refusal build(dt, ModelOptions(carbon = :ets))  # no co2
 
     dr = retax(dt; ty_factor = 0.5, tc_factor = 1.3)
     @test sum(dr.tax0) ≈ 0.5 * sum(dt.tax0)
@@ -172,7 +172,8 @@ end
         filter(startswith("consumer_taxes"), collect(keys(md))));
         md["consumer_taxes_total"] = "0.0")))
     @test all(iszero, d0.ctax0)
-    @test_logs (:warn, r"zero consumer-tax take") match_mode = :any retax(d0; tc_factor = 1.3)
+    @test_logs (:warn, r"^tc_factor scales a zero consumer-tax take in RegionB, RegionA, RegionC, RoW,") retax(
+        d0; tc_factor = 1.3)
     da = retax(de; tc_factor = 1.02, tc_form = :additive)
     cb = [sum(de.cons0[:, r]) + de.m_c0[r] for r in 1:Re]
     # the rate is tax-inclusive, so the take it implies puts it back on the gross column
@@ -180,14 +181,12 @@ end
     @test all(isapprox.(da.tc0, da.ctax0 ./ (cb .+ da.ctax0)))
     @test_throws Refusal retax(de; tc_factor = 2.0, tc_form = :additive)
     @test_throws Refusal retax(de; tc_factor = [1.0, 1.3])
-    if hasfixture("tiny")
-        mc = run_montecarlo(dt, ModelOptions(),
-            dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0),
-            MCSpec(tax = rng -> (ty = 0.4 + 1.0 * rand(rng), tc = [1.02]),
-                   tc_form = :additive), 3)
-        @test mc.n_ok == 3
-        @test length(unique(round.(mc.draws[:gdp][:, 2], digits = 12))) > 1
-    end
+    mc = run_montecarlo(dt, ModelOptions(),
+        dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.1 : 0.0),
+        MCSpec(tax = rng -> (ty = 0.4 + 1.0 * rand(rng), tc = [1.02]),
+               tc_form = :additive), 3)
+    @test mc.n_ok == 3
+    @test length(unique(round.(mc.draws[:gdp][:, 2], digits = 12))) > 1
     # the transfer form is refused where it reads nothing
     @test_throws "unknown tax_floor" retax(dt; tax_floor = :nope)
     @test_throws r"carries none" retax(dt; ty_factor = 0.5, tax_floor = :scaled)
@@ -244,7 +243,7 @@ end
         carbon_basket = :nope))
     @test_throws Refusal build(de, ModelOptions(trade = :mrio,
         carbon_basket = :ghg))                       # no instrument to price it
-    hasfixture("tiny") && @test_throws Refusal build(load_data(datadir("tiny")),
+    @test_throws Refusal build(load_data(datadir("small_one_region")),
         ModelOptions(carbon = :tax, carbon_basket = :ghg))   # no gas columns
 end
 
@@ -317,29 +316,27 @@ end
         run_dynamics(mr, dynoff(n_periods = 2, carbon_price_hh = (r, t) -> t >= 2 ? ph : 0.0))
         @test value(mr.m[:GOVT]) ≈ receipts(mr, legkg(mr)) rtol = 1e-8
     end
-    # prod_tiny's goods merge fuel with other products, so :auto stays on consumption, :fuel warns
+    # example_small's goods mix fuel with other products
     dp = load_data(datadir("example_small"))
-    @test_logs (:warn, r"fuel is under half") match_mode = :any build(dp,
+    @test_logs (:warn, r"^household_emissions = :fuel: fuel is under half") build(dp,
         ModelOptions(trade = :mrio, household_emissions = :fuel))
-    @test (@test_logs (:warn, r"auto: .* in RegionA, RegionB, RoW, so") match_mode = :any resolve_options(
+    @test (@test_logs (:warn, r"^household_emissions = :auto: .* in RegionA, RegionB, RoW, so") resolve_options(
         dp, ModelOptions(trade = :mrio))).household_emissions === :consumption
     # one region at fuel alone leaves :auto on consumption, naming only the others
     fs = copy(dp.cons_fuel_sh); fs[:, findfirst(==("RegionB"), dp.regions)] .= 1.0
-    @test (@test_logs (:warn, r"auto: .* in RegionA, RoW, so") match_mode = :any resolve_options(
+    @test (@test_logs (:warn, r"^household_emissions = :auto: .* in RegionA, RoW, so") resolve_options(
         _with(dp; cons_fuel_sh = fs), ModelOptions(trade = :mrio))).household_emissions ===
           :consumption
-    if hasfixture("prod_tiny_ext")
-        dx = load_data(datadir("prod_tiny_ext"))
-        @test (@test_logs (:warn, r"no household CO2 by row") match_mode = :any resolve_options(
-            dx, ModelOptions())).household_emissions === :consumption
-        @test_throws r"carries none by row" build(dx, ModelOptions(household_emissions = :fuel))
-    end
+    dx = load_data(datadir("small_open"))
+    @test (@test_logs (:warn, r"^household_emissions = :auto: this dataset carries no household CO2 by row") resolve_options(
+        dx, ModelOptions())).household_emissions === :consumption
+    @test_throws r"carries none by row" build(dx, ModelOptions(household_emissions = :fuel))
     @test_throws Refusal build(de, ModelOptions(trade = :mrio,
         household_emissions = :nope))
 
     @test_throws Refusal build(de, ModelOptions(trade = :mrio,
         carbon_hh = true))                           # no carbon price to charge
-    hasfixture("tiny") && @test_throws Refusal build(load_data(datadir("tiny")),
+    @test_throws Refusal build(load_data(datadir("small_one_region")),
         ModelOptions(carbon = :tax, carbon_hh = true))       # no co2_hh
     @test_throws Refusal run_dynamics(build(de, ModelOptions(trade = :mrio,
         carbon = :tax)), dynoff(n_periods = 2, carbon_price_hh = (r, t) -> 0.1))
@@ -547,14 +544,14 @@ end
                                              export_transform = :cet)), shk(dl))
     @test abs(gap(rc, 2)) < 1e-12
 end
-hasfixture("prod_tiny_ext") && @testset "consumption-based emissions on the external path" begin
+@testset "consumption-based emissions on the external path" begin
     shk(d) = (sj = d.sectors[argmax(d.x0)];
               dynoff(n_periods = 2, report_detail = :extended,
                      phil = (s, t) -> s == sj && t >= 2 ? 0.9 : 1.0))
     gap(res, t) = (rt = res.regional[res.regional.period .== t, :];
                    sum(rt.co2_footprint) / sum(rt.co2) - 1)
     # external path: the territorial gap is the embodied-export leg
-    dx = load_data(datadir("prod_tiny_ext"))
+    dx = load_data(datadir("small_open"))
     mx = build(dx, ModelOptions(public_agents = :regional))
     rx = run_dynamics(mx, shk(dx))
     fp = emissions_footprint(mx)
@@ -570,7 +567,10 @@ hasfixture("prod_tiny_ext") && @testset "consumption-based emissions on the exte
     cm = 0.5 * dx.co2[jm] / dx.imp0[jm]
     pm = 0.25 / maximum(dx.co2 ./ dx.x0)
     om = (; public_agents = :regional, esub_imp = 2.0, carbon = :tax, carbon_levy = :fuel)
-    mc = build(dx, ModelOptions(; om..., carbon_import_content = Dict(sm => cm)))
+    mc = test_warns(() -> build(dx, ModelOptions(; om..., carbon_import_content = Dict(sm => cm))),
+                    r"^carbon_levy = :fuel prices \S+ of benchmark emissions on the fuel legs;",
+                    (:info, r"^no fuel account for "); allow = AUTO_EMISSIONS,
+                    min_level = Test.Logging.Info)
     @test sum(carbon_out(dx, mc.opts)) + sum(import_carbon(dx, mc.opts)) ≈ sum(dx.co2)
     rcm = run_dynamics(mc, dynoff(n_periods = 2, carbon_price = (s, t) -> t >= 2 ? pm : 0.0))
     @test all(isapprox.(rcm.sectoral.output[1:ne], 1.0; atol = 1e-8))
@@ -603,182 +603,190 @@ hasfixture("prod_tiny_ext") && @testset "consumption-based emissions on the exte
     fp_r(dd) = (mn = build(dd, ModelOptions(national_allocation = :quantity));
                 run_dynamics(mn, shk(dd));
                 emissions_footprint(mn).fr)
-    dsw = load_data(datadir("prod_tiny_ext"))
+    dsw = load_data(datadir("small_open"))
     dsw.m_g0 .= reverse(dsw.m_g0); dsw.m_i0 .= reverse(dsw.m_i0)
     dsw.m_n0 .= reverse(dsw.m_n0)
     f0, f1 = fp_r(dx), fp_r(dsw)
     @test maximum(abs.(f0 .- f1)) < 1e-9 * sum(f0)
 end
 
-if hasfixture("exio3_klems")
-    @testset "fuel-side carbon levy" begin
-        d = load_data(datadir("exio3_klems"))
-        S, Rg = d.sectors, d.regions
-        n = length(S)
-        ccarb = fuel_content(d)
-        # the content is a property of the fuel row, so its buyers in one region share it
-        function uniform(dd, cc)
-            nd = length(dd.sectors)
-            # a column scaled down to its measured emissions leaves the row's content
-            free = [sum(dd.qcarb[:, j]) < dd.co2[j] * (1 - 1e-9) for j in 1:nd]
-            same(i, r) = (J = [j for j in 1:nd if dd.region_of[j] == r && dd.Z0[i, j] > 0 &&
-                               free[j]];
-                          !any(cc[i, j] > 0 for j in J) ||
-                          all(isapprox(cc[i, j], cc[i, J[1]]; rtol = 1e-9) for j in J))
-            return all(same(i, r) for i in 1:nd, r in eachindex(dd.regions))
-        end
-        dt = load_data(datadir("example_big"))
-        d3 = load_data(datadir("exio3"))            # ungrouped rows: one content per row
-        @test uniform(d3, fuel_content(d3))
-        fuels = ("Mining of coal and lignite", "Extraction of crude petroleum",
-                 "Extraction of natural gas", "Extraction, liquefaction",
-                 "Manufacture of coke oven", "Petroleum Refinery", "Manufacture of gas;")
-        isf = [any(startswith(split(s, ":"; limit = 2)[2], f) for f in fuels) for s in d3.sectors]
-        @test all(iszero, d3.hhco2[.!isf, :]) && all(>(0), vec(sum(d3.hhco2[isf, :], dims = 1)))
-        @test all(==(1.0), hh_fuel_share(d3)) && all(>(0.9999), hh_fuel_share(d))
-        # households burn briquettes bought on the coal row, so coal and coke share one content
-        hc3 = hh_content(d3)
-        kg(f, r) = maximum(hc3[startswith.(last.(split.(d3.sectors, ":"; limit = 2)), f), r])
-        @test all(isapprox(kg(fuels[1], r), kg(fuels[5], r); rtol = 5e-3)
-                  for r in 1:3)                     # measured 1.27e-3 at most (RegionC), bound 5e-3
-        # the fit meets the column margin, so coverage is the placeable share of the measure
-        cover(dd, r) = (m = dd.region_of .== findfirst(==(r), dd.regions);
-                        sum(dd.qcarb[:, m]) / sum(dd.co2[m]))
-        @test all(0.3 < cover(dt, r) < 1.0 for r in ("RegionA", "RegionB"))
-        # a region whose publishing members buy under half its fuel stays on the output basis
-        @test all(iszero(cover(dt, r)) for r in ("RegionC", "RoW"))
-        # the floor is the loader's: at zero RoW carries its publishing members' rate, RegionC has none
-        dv = load_data(datadir("example_big"); fuel_coverage = 0.0)
-        @test cover(dv, "RoW") > 0.5 && iszero(cover(dv, "RegionC"))
-        cols(dd, r) = dd.qcarb[:, dd.region_of .== findfirst(==(r), dd.regions)]
-        @test all(cols(dv, r) ≈ cols(dt, r) for r in ("RegionB", "RegionA"))
-        @test_throws Refusal load_data(datadir("example_big"); fuel_coverage = 2.0)
-        @test all(vec(sum(d.qcarb, dims = 1)) .<= d.co2 .* (1 + 1e-9))
-        # a kg is not money, so the account does not follow the monetary scale
-        @test sum(load_data(datadir("exio3_klems"); scale = 1e3).qcarb) ≈ sum(d.qcarb)
-        # a cut cell has no leg to price, so it carries no content
-        dc = load_data(datadir("exio3_klems"); flow_cutoff = 1e-4)
-        @test all(iszero, dc.qcarb[dc.Z0 .<= 0])
-        of = ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
-                          carbon_levy = :fuel)
-        @test sum(carbon_out(d, of)) + sum(d.qcarb) ≈ sum(d.co2)
-        @test all(carbon_out(d, of) .>= -1e-9)
-        og = ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
-                          carbon_levy = :fuel, carbon_basket = :ghg)
-        @test all(carbon_out(d, og) .>= -1e-9)
-        @test sum(carbon_out(d, og)) + sum(d.qcarb) ≈ sum(carbon_base(d, og))
-
-        cells = [(i, j) for j in 1:n, i in 1:n if ccarb[i, j] > 0]
-        tval(v) = v isa Real ? Float64(v) : value(v)
-        legs(mm, i, j) = [N for N in MPSGE.netputs(mm.m[:Y][S[j]], mm.m[:PD][S[i]])
-                          if N isa MPSGE.Input]
-        legq(mm, i, j) = sum(value(compensated_demand(N; depth = 0))
-                             for N in legs(mm, i, j); init = 0.0) * value(mm.m[:Y][S[j]])
-        # receipts as MPSGE forms them: the leg's own rate on the leg's own value
-        legrev(mm, i, j) = sum(tval(MPSGE.tax(t)) for N in legs(mm, i, j)
-                               for t in MPSGE.taxes(N); init = 0.0) *
-                           legq(mm, i, j) * value(mm.m[:PD][S[i]])
-        mf = build(d, of)
-        # a levied cell carries a tax whatever nest its label puts the leg in
-        @test all(!isempty(legs(mf, i, j)) for (i, j) in cells)
-        @test all(!isempty(MPSGE.taxes(N)) for (i, j) in cells for N in legs(mf, i, j))
-        pco = 1e-7                             # EUR 100 per tonne, in M.EUR per kg
-        path = (s, t) -> t >= 2 ? pco : 0.0
-        r1 = run_dynamics(mf, dynoff(n_periods = 2))
-        @test all(isapprox.(r1.agg.gdp, 1.0; atol = 1e-6))
-        @test all(isapprox.(r1.sectoral.output, 1.0; atol = 1e-6))
-        reset_model!(mf)
-        run_dynamics(mf, dynoff(n_periods = 3, carbon_price = path))
-        # prices have moved, so a rate on the purchase value would not give pco back
-        @test maximum(abs(value(mf.m[:PD][S[i]]) - 1) for (i, j) in cells) > 1e-4
-        @test all(isapprox(legrev(mf, i, j) / (ccarb[i, j] * legq(mf, i, j)), pco;
-                           rtol = 1e-9) for (i, j) in cells)
-        tyrev = sum(value(mf.m[:ty][S[j]]) * value(mf.m[:PD][S[j]]) * d.x0[j] *
-                    value(mf.m[:Y][S[j]]) for j in 1:n)
-        outrev = sum(value(mf.m[:CTAX][S[j]]) * d.x0[j] *
-                     value(mf.m[:Y][S[j]]) for j in 1:n)
-        fuelrev = sum(legrev(mf, i, j) for (i, j) in cells)
-        @test fuelrev > 0
-        @test value(mf.m[:GOVT]) ≈ value(mf.m[:GDEF]) + tyrev + outrev + fuelrev +
-              sum(d.tc0[ri] * value(mf.m[:CBUD][Rg[ri]]) for ri in eachindex(Rg)) rtol = 1e-8
-
-        # carbon_revenue = :household pays the fuel receipts to the buyer's household
-        mh = build(d, ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
-                                   carbon_levy = :fuel, carbon_revenue = :household))
-        hpay = [(MPSGE.tax_agent(t), mh.m[:HH][Rg[d.region_of[j]]])
-                for (i, j) in cells for N in legs(mh, i, j) for t in MPSGE.taxes(N)]
-        @test !isempty(hpay) && all(a == h for (a, h) in hpay)
-
-        # the technique effect: the energy nest's elasticity is what moves the fuel share
-        gas = findfirst(==("RegionA:Natural gas"), S)
-        el = findfirst(==("RegionA:Production of electricity"), S)
-        jg = argmax([min(d.Z0[gas, j], d.Z0[el, j]) for j in 1:n])
-        # the CES quantity index of the flat origin nest holding the leg, one at the base
-        function composite(mm, i, j)
-            nd = only(unique(MPSGE.parent(N)[1] for N in legs(mm, i, j)))
-            occursin(r"^arm\d+$", string(MPSGE.name(nd))) ||
-                return legq(mm, i, j) / sum(value(MPSGE.base_quantity(N)) for N in legs(mm, i, j))
-            kids = MPSGE.children(nd)
-            th = [value(MPSGE.quantity(c)) for c in kids] ./ value(MPSGE.quantity(nd))
-            q = [value(compensated_demand(c; depth = 0)) / value(MPSGE.base_quantity(c))
-                 for c in kids]
-            s = value(MPSGE.elasticity(nd)); ρ = (s - 1) / s
-            return (s == 1 ? prod(q .^ th) : sum(th .* q .^ ρ)^(1 / ρ)) * value(mm.m[:Y][S[j]])
-        end
-        function moved(o)
-            mm = build(d, o)
-            run_dynamics(mm, dynoff(n_periods = 3, carbon_price = path))
-            return composite(mm, gas, jg) / composite(mm, el, jg) - 1, mm
-        end
-        fo = (trade = :mrio, carbon = :tax, carbon_levy = :fuel, armington_nesting = :flat)
-        # the sign is undetermined: electricity's own price rises with its fuel bill too
-        @test abs(first(moved(ModelOptions(; fo..., production = :klems, sigma_e = 0.8)))) > 1e-3
-        @test abs(first(moved(ModelOptions(; fo..., production = :klems, sigma_e = 0.0)))) < 1e-9
-        # Leontief still prices the carbon, it just cannot move the ratio
-        gap, ml = moved(ModelOptions(; fo..., production = :leontief))
-        @test abs(gap) < 1e-9
-        @test sum(legrev(ml, i, j) for (i, j) in cells) > 0
-
-        # a cap met by substitution as well as by scale costs less contraction
-        cap0 = sum(d.co2)
-        capf = t -> t >= 2 ? 0.97 * cap0 : cap0
-        function capped(o)
-            r = run_dynamics(build(d, o), dynoff(n_periods = 3, ets_cap = capf))
-            return r.agg.gdp[3], sum(r.sectoral[r.sectoral.period .== 3, :co2])
-        end
-        gout, eout = capped(ModelOptions(trade = :mrio, production = :klems,
-                                         carbon = :ets))
-        gfuel, efuel = capped(ModelOptions(trade = :mrio, production = :klems,
-                                           carbon = :ets, carbon_levy = :fuel))
-        gaux, eaux = capped(ModelOptions(trade = :mrio, production = :klems,
-            carbon = :ets, carbon_levy = :fuel, ets_clearing = :auxiliary))
-        @test all(e <= 0.97 * cap0 * (1 + 2e-4) for e in (eout, efuel, eaux))
-        @test all(g > gout - 1e-6 for g in (gfuel, gaux))    # a margin never costs more
-
-        # the extended frame closes the footprint on the territorial total, fuel legs and all
-        reset_model!(mf)
-        rex = run_dynamics(mf, dynoff(n_periods = 2, report_detail = :extended,
-                                      carbon_price = path))
-        gapx(t) = (rt = rex.regional[rex.regional.period .== t, :];
-                   sum(rt.co2_footprint) / sum(rt.co2) - 1)
-        @test abs(gapx(1)) < 1e-10 && abs(gapx(2)) < 1e-10
-
-        @test !_same_opts(ModelOptions(trade = :mrio, carbon = :tax),
-                          ModelOptions(trade = :mrio, carbon = :tax, carbon_levy = :fuel))
-        @test_throws r"carries no qcarb columns" build(load_data(datadir("prod_tiny_ext")),
-            ModelOptions(carbon = :tax, carbon_levy = :fuel))
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            carbon_levy = :fuel))                        # no instrument to price with
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio, carbon = :tax,
-            carbon_levy = :nope))
-        @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-            production = :klems, carbon = :tax, carbon_levy = :fuel,
-            armington = :region))
+@testset "fuel-side carbon levy" begin
+    d = load_data(datadir("example_big"))
+    S, Rg = d.sectors, d.regions
+    n = length(S)
+    ccarb = fuel_content(d)
+    # the content is a property of the fuel row, so its buyers in one region share it
+    function uniform(dd, cc)
+        nd = length(dd.sectors)
+        # a column scaled down to its measured emissions leaves the row's content
+        free = [sum(dd.qcarb[:, j]) < dd.co2[j] * (1 - 1e-9) for j in 1:nd]
+        same(i, r) = (J = [j for j in 1:nd if dd.region_of[j] == r && dd.Z0[i, j] > 0 &&
+                           free[j]];
+                      !any(cc[i, j] > 0 for j in J) ||
+                      all(isapprox(cc[i, j], cc[i, J[1]]; rtol = 1e-9) for j in J))
+        return all(same(i, r) for i in 1:nd, r in eachindex(dd.regions))
     end
+    # the ungrouped table too: a row's buyers in one region share its content
+    dg = load_data(datadir("big_ungrouped"); flow_cutoff = 1e-4)
+    isfree(j) = sum(dg.qcarb[:, j]) < dg.co2[j] * (1 - 1e-9)
+    nfree = count(isfree, eachindex(dg.sectors))
+    @test nfree > length(dg.sectors) ÷ 2
+    fc = fuel_content(dg)
+    @test any(count(j -> dg.region_of[j] == r && fc[i, j] > 0 && isfree(j),
+                    eachindex(dg.sectors)) >= 2
+              for i in eachindex(dg.sectors), r in eachindex(dg.regions))
+    @test uniform(dg, fc)
+    @test all(iszero, d.hhco2[.!d.emask, :])
+    @test all(>(0), vec(sum(d.hhco2[d.emask, :], dims = 1)))
+    @test all(==(1.0), hh_fuel_share(dg)) && all(==(1.0), hh_fuel_share(d))
+    # household content pools a good's origins
+    hc = hh_content(dg)
+    for f in ("Coal", "Coke"), r in eachindex(dg.regions)
+        p = [i for (i, s) in enumerate(dg.sectors)
+             if startswith(last(split(s, ":"; limit = 2)), f) && dg.cons0[i, r] > 0]
+        k(i) = dg.hhco2[i, r] / dg.cons0[i, r]
+        @test length(p) > 1 && all(isapprox(hc[i, r], hc[p[1], r]; rtol = 1e-9) for i in p) &&
+              !all(isapprox(k(i), k(p[1]); rtol = 1e-9) for i in p)
+    end
+    # the fit meets the column margin, so coverage is the placeable share of the measure
+    cover(dd, r) = (m = dd.region_of .== findfirst(==(r), dd.regions);
+                    sum(dd.qcarb[:, m]) / sum(dd.co2[m]))
+    @test all(0.3 < cover(d, r) < 1.0 for r in ("RegionA", "RegionB"))
+    # a region whose publishing members buy under half its fuel stays on the output basis
+    @test all(iszero(cover(d, r)) for r in ("RegionC", "RoW"))
+    # the floor is the loader's: at zero RoW carries its publishing members' rate, RegionC has none
+    dv = load_data(datadir("example_big"); fuel_coverage = 0.0)
+    @test cover(dv, "RoW") > 0.5 && iszero(cover(dv, "RegionC"))
+    cols(dd, r) = dd.qcarb[:, dd.region_of .== findfirst(==(r), dd.regions)]
+    @test all(cols(dv, r) ≈ cols(d, r) for r in ("RegionB", "RegionA"))
+    @test_throws Refusal load_data(datadir("example_big"); fuel_coverage = 2.0)
+    @test all(vec(sum(d.qcarb, dims = 1)) .<= d.co2 .* (1 + 1e-9))
+    # a kg is not money, so the account does not follow the monetary scale
+    @test sum(load_data(datadir("example_big"); scale = 1e3).qcarb) ≈ sum(d.qcarb)
+    # a cut cell has no leg to price, so it carries no content
+    dc = load_data(datadir("example_big"); flow_cutoff = 1e-4)
+    @test all(iszero, dc.qcarb[dc.Z0 .<= 0])
+    of = ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
+                      carbon_levy = :fuel)
+    @test sum(carbon_out(d, of)) + sum(d.qcarb) ≈ sum(d.co2)
+    @test all(carbon_out(d, of) .>= -1e-9)
+    og = ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
+                      carbon_levy = :fuel, carbon_basket = :ghg)
+    @test all(carbon_out(d, og) .>= -1e-9)
+    @test sum(carbon_out(d, og)) + sum(d.qcarb) ≈ sum(carbon_base(d, og))
+
+    cells = [(i, j) for j in 1:n, i in 1:n if ccarb[i, j] > 0]
+    tval(v) = v isa Real ? Float64(v) : value(v)
+    legs(mm, i, j) = [N for N in MPSGE.netputs(mm.m[:Y][S[j]], mm.m[:PD][S[i]])
+                      if N isa MPSGE.Input]
+    legq(mm, i, j) = sum(value(compensated_demand(N; depth = 0))
+                         for N in legs(mm, i, j); init = 0.0) * value(mm.m[:Y][S[j]])
+    # receipts as MPSGE forms them: the leg's own rate on the leg's own value
+    legrev(mm, i, j) = sum(tval(MPSGE.tax(t)) for N in legs(mm, i, j)
+                           for t in MPSGE.taxes(N); init = 0.0) *
+                       legq(mm, i, j) * value(mm.m[:PD][S[i]])
+    mf = build(d, of)
+    # a levied cell carries a tax whatever nest its label puts the leg in
+    @test all(!isempty(legs(mf, i, j)) for (i, j) in cells)
+    @test all(!isempty(MPSGE.taxes(N)) for (i, j) in cells for N in legs(mf, i, j))
+    pco = 1e-7                             # EUR 100 per tonne, in M.EUR per kg
+    path = (s, t) -> t >= 2 ? pco : 0.0
+    r1 = run_dynamics(mf, dynoff(n_periods = 2))
+    @test all(isapprox.(r1.agg.gdp, 1.0; atol = 1e-6))
+    @test all(isapprox.(r1.sectoral.output, 1.0; atol = 1e-6))
+    reset_model!(mf)
+    run_dynamics(mf, dynoff(n_periods = 3, carbon_price = path))
+    # prices have moved, so a rate on the purchase value would not give pco back
+    @test maximum(abs(value(mf.m[:PD][S[i]]) - 1) for (i, j) in cells) > 1e-4
+    @test all(isapprox(legrev(mf, i, j) / (ccarb[i, j] * legq(mf, i, j)), pco;
+                       rtol = 1e-9) for (i, j) in cells)
+    tyrev = sum(value(mf.m[:ty][S[j]]) * value(mf.m[:PD][S[j]]) * d.x0[j] *
+                value(mf.m[:Y][S[j]]) for j in 1:n)
+    outrev = sum(value(mf.m[:CTAX][S[j]]) * d.x0[j] *
+                 value(mf.m[:Y][S[j]]) for j in 1:n)
+    fuelrev = sum(legrev(mf, i, j) for (i, j) in cells)
+    @test fuelrev > 0
+    @test value(mf.m[:GOVT]) ≈ value(mf.m[:GDEF]) + tyrev + outrev + fuelrev +
+          sum(d.tc0[ri] * value(mf.m[:CBUD][Rg[ri]]) for ri in eachindex(Rg)) rtol = 1e-8
+
+    # carbon_revenue = :household pays the fuel receipts to the buyer's household
+    mh = build(d, ModelOptions(trade = :mrio, production = :klems, carbon = :tax,
+                               carbon_levy = :fuel, carbon_revenue = :household))
+    hpay = [(MPSGE.tax_agent(t), mh.m[:HH][Rg[d.region_of[j]]])
+            for (i, j) in cells for N in legs(mh, i, j) for t in MPSGE.taxes(N)]
+    @test !isempty(hpay) && all(a == h for (a, h) in hpay)
+
+    # the technique effect: the energy nest's elasticity is what moves the fuel share
+    gas = findfirst(==("RegionA:Natural gas"), S)
+    el = findfirst(==("RegionA:Coke oven and petroleum refinery"), S)
+    jg = argmax([min(d.Z0[gas, j], d.Z0[el, j]) for j in 1:n])
+    # the CES quantity index of the flat origin nest holding the leg, one at the base
+    function composite(mm, i, j)
+        nd = only(unique(MPSGE.parent(N)[1] for N in legs(mm, i, j)))
+        occursin(r"^arm\d+$", string(MPSGE.name(nd))) ||
+            return legq(mm, i, j) / sum(value(MPSGE.base_quantity(N)) for N in legs(mm, i, j))
+        kids = MPSGE.children(nd)
+        th = [value(MPSGE.quantity(c)) for c in kids] ./ value(MPSGE.quantity(nd))
+        q = [value(compensated_demand(c; depth = 0)) / value(MPSGE.base_quantity(c))
+             for c in kids]
+        s = value(MPSGE.elasticity(nd)); ρ = (s - 1) / s
+        return (s == 1 ? prod(q .^ th) : sum(th .* q .^ ρ)^(1 / ρ)) * value(mm.m[:Y][S[j]])
+    end
+    function moved(o)
+        mm = build(d, o)
+        run_dynamics(mm, dynoff(n_periods = 3, carbon_price = path))
+        return composite(mm, gas, jg) / composite(mm, el, jg) - 1, mm
+    end
+    fo = (trade = :mrio, carbon = :tax, carbon_levy = :fuel, armington_nesting = :flat)
+    # sign undetermined
+    @test abs(first(moved(ModelOptions(; fo..., production = :klems, sigma_e = 0.8)))) > 1e-3
+    @test abs(first(moved(ModelOptions(; fo..., production = :klems, sigma_e = 0.0)))) < 1e-9
+    # Leontief still prices the carbon, it just cannot move the ratio
+    gap, ml = test_warns(() -> moved(ModelOptions(; fo..., production = :leontief)),
+                         r"^carbon_levy = :fuel with production = leontief prices the fuel of an essential leg",
+                         r"^carbon_levy = :fuel prices \S+ of benchmark emissions on the fuel legs;")
+    @test abs(gap) < 1e-9
+    @test sum(legrev(ml, i, j) for (i, j) in cells) > 0
+
+    # a cap met by substitution as well as by scale costs less contraction
+    cap0 = sum(d.co2)
+    capf = t -> t >= 2 ? 0.97 * cap0 : cap0
+    function capped(o)
+        r = run_dynamics(build(d, o), dynoff(n_periods = 3, ets_cap = capf))
+        return r.agg.gdp[3], sum(r.sectoral[r.sectoral.period .== 3, :co2])
+    end
+    gout, eout = capped(ModelOptions(trade = :mrio, production = :klems,
+                                     carbon = :ets))
+    gfuel, efuel = capped(ModelOptions(trade = :mrio, production = :klems,
+                                       carbon = :ets, carbon_levy = :fuel))
+    gaux, eaux = capped(ModelOptions(trade = :mrio, production = :klems,
+        carbon = :ets, carbon_levy = :fuel, ets_clearing = :auxiliary))
+    @test all(e <= 0.97 * cap0 * (1 + 2e-4) for e in (eout, efuel, eaux))
+    @test all(g > gout - 1e-6 for g in (gfuel, gaux))    # a margin never costs more
+
+    # the extended frame closes the footprint on the territorial total, fuel legs and all
+    reset_model!(mf)
+    rex = run_dynamics(mf, dynoff(n_periods = 2, report_detail = :extended,
+                                  carbon_price = path))
+    gapx(t) = (rt = rex.regional[rex.regional.period .== t, :];
+               sum(rt.co2_footprint) / sum(rt.co2) - 1)
+    @test abs(gapx(1)) < 1e-10 && abs(gapx(2)) < 1e-10
+
+    @test !_same_opts(ModelOptions(trade = :mrio, carbon = :tax),
+                      ModelOptions(trade = :mrio, carbon = :tax, carbon_levy = :fuel))
+    @test_throws r"carries no qcarb columns" build(load_data(datadir("small_open")),
+        ModelOptions(carbon = :tax, carbon_levy = :fuel))
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        carbon_levy = :fuel))                        # no instrument to price with
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio, carbon = :tax,
+        carbon_levy = :nope))
+    @test_throws Refusal build(d, ModelOptions(trade = :mrio,
+        production = :klems, carbon = :tax, carbon_levy = :fuel,
+        armington = :region))
 end
 
-hasfixture("prod_tiny_ext") && @testset "the measurements' copies run the benchmark regime of period one" begin
-    de = load_data(datadir("prod_tiny_ext"))
+@testset "the measurements' copies run the benchmark regime of period one" begin
+    de = load_data(datadir("small_open"))
     oe = ModelOptions(carbon = :ets)
     me = build(de, oe)
     E0 = sum(carbon_out(de, oe))
@@ -799,8 +807,8 @@ hasfixture("prod_tiny_ext") && @testset "the measurements' copies run the benchm
         _with(dy; ets_cap = nothing, measurement_paths = :policies), de)
     @test_throws r"unknown measurement_paths" _check_options(oe,
         _with(dy; measurement_paths = :scenario), de)
-    # every gap within tolerance, the cap binding or not; at most 4.48e-12 of the stock, tenfold
-    gr(y) = (dc = steered(build(de, oe), y); within(dc) && all(steer_miss(dc) .<= 4.5e-11))
+    # every gap within tolerance, the cap binding or not
+    gr(y) = (dc = steered(build(de, oe), y); within(dc) && all(steer_miss(dc) .<= 2.6e-11))
     @test gr(dy)
     @test gr(_with(dy; ets_cap = t -> t >= 3 ? 0.99 * E0 : 10 * E0))
     @test gr(_with(dy; debt_interest = 0.02))

@@ -1,25 +1,28 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "wage-setting closure regimes" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     shock = dynoff(n_periods = 6, epsilon = (r, t) -> 2 <= t <= 4 ? 0.2 : 0.0)
-    function regime(lc)
+    function regime(lc, notes...)
         base = run_dynamics(build(d, ModelOptions(labour = lc)), dynoff(n_periods = 4))
         @test all(isapprox.(base.agg.gdp, 1.0; atol = 1e-7))
         @test all(isapprox.(base.regional.unemployment, lc.ur0; atol = 1e-7))
-        run_dynamics(build(d, ModelOptions(labour = lc)), shock)
+        m = build(d, ModelOptions(labour = lc))
+        test_warns(() -> run_dynamics(m, shock), notes...)
     end
-    fnw = regime(fixed_nominal_wage())
+    # the fixed nominal wage passes the shock to RegionB's capital income, below its funds
+    fnw = regime(fixed_nominal_wage(), FUNDS_NOTE)
     rwc = regime(real_wage_curve())
-    empdrop(r) = 1 - minimum(r.regional.employment) / r.regional.employment[1]
-    wagedrop(r) = 1 - minimum(r.regional.wage) / r.regional.wage[1]
+    own(r, c) = r.regional[r.regional.region .== d.regions[1], c]
+    empdrop(r) = 1 - minimum(own(r, :employment)) / own(r, :employment)[1]
+    wagedrop(r) = 1 - minimum(own(r, :wage)) / own(r, :wage)[1]
     @test empdrop(fnw) > empdrop(rwc)      # fixed wage → adjustment on employment
     @test wagedrop(rwc) > wagedrop(fnw)    # wage curve → adjustment on the wage
     @test wagedrop(fnw) < 1e-6             # nominal wage truly fixed
 end
 
 @testset "sector labour shares drift at hire and fire speeds" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     s1 = d.sectors[1]
     n = length(d.sectors)
     mm = build(d, ModelOptions(labour_mobility = :cet, esub_lab_cet = 1.5))
@@ -36,7 +39,9 @@ end
     r4 = go(T = 4, labour_reallocation = :partial, hire_speed = 0.3, fire_speed = 0.5,
             phil = shock)
     l4 = lam(s1)
-    r6 = go(labour_reallocation = :partial, hire_speed = 0.3, fire_speed = 0.5, phil = shock)
+    # the converging overshoot as the shock ends is not reported
+    r6 = @test_logs min_level = Test.Logging.Warn go(labour_reallocation = :partial,
+        hire_speed = 0.3, fire_speed = 0.5, phil = shock)
     l6 = lam(s1)
     @test abs(log(l4)) > 1e-4 && abs(log(l6)) < abs(log(l4))
     @test !isapprox(r6.sectoral.output[3n + 1], ri.sectoral.output[3n + 1]; rtol = 1e-6)
@@ -53,13 +58,280 @@ end
     @test_throws Refusal go(hire_speed = 0.3)
     @test_throws Refusal run_dynamics(build(d, ModelOptions()),
                                              dynoff(n_periods = 2, labour_reallocation = :partial))
-    @test_logs (:warn, r"twice the labour transformation") match_mode = :any go(
+    @test_logs (:warn, r"^hire or fire speed at or above twice the labour transformation") go(
         T = 2, labour_reallocation = :partial, hire_speed = 4.0)
+    # each distinct set of fast sectors warns once
+    lone = [i == 1 ? 4.0 : 0.3 for i in 1:n]
+    logs, _ = Test.collect_test_logs() do
+        foreach(h -> go(T = 2, labour_reallocation = :partial, hire_speed = h), (4.0, 4.0, lone))
+    end
+    check_logs(logs, r"^hire or fire speed at or above twice the labour transformation")
+    @test length(logs) == 2 && logs[1].message != logs[2].message
+    # at four times the elasticity the swings widen, and the run reports it
+    @test_logs (:warn, r"^hire or fire speed at or above twice the labour transformation") (:warn,
+        r"^the sector labour share drift of the run diverges: \d+ event\(s\) in \d+ sector\(s\), the first in RegionA:g0"
+    ) go(T = 8, labour_reallocation = :partial, hire_speed = 4.0, fire_speed = 4.0, phil = shock)
+    # gaps that grow or swing wider while the shock itself is still moving are not divergence
+    ramp = (s, t) -> s == s1 && 2 <= t <= 6 ? 1.0 + 0.02 * (t - 1)^2 : 1.0
+    @test_logs min_level = Test.Logging.Warn go(T = 12, labour_reallocation = :partial,
+        hire_speed = 0.3, fire_speed = 0.5, phil = ramp)
+    two = (s, t) -> s == s1 ? (t == 2 ? 1.03 : 5 <= t <= 6 ? 1.2 : 1.0) : 1.0
+    @test_logs min_level = Test.Logging.Warn go(T = 12, labour_reallocation = :partial,
+        hire_speed = 0.3, fire_speed = 0.5, phil = two)
+    # moving paths: reported at fast speeds, not at slow ones nor for separated shocks
+    fast_note = r"^hire or fire speed at or above twice the labour transformation"
+    fast_drift = r"^the sector labour share drift of the run diverges: "
+    ramp_on = (s, t) -> s == s1 ? 1.0 + 0.01 * (t - 1) : 1.0
+    trend = (s, t) -> 1.01^(t - 1) * shock(s, t)
+    knots = [1.0, 1.06, 1.10, 1.17, 1.21, 1.30, 1.33]
+    knotted = (s, t) -> s == s1 ? (k = (t - 1) ÷ 5 + 1; f = ((t - 1) % 5) / 5;
+                                   knots[k] + f * (knots[k + 1] - knots[k])) : 1.0
+    noisy = (s, t) -> 1.015^(t - 1) *
+                      (1 + 0.002 * sin(12.9898t + 78.233 * findfirst(==(s), d.sectors)))
+    for (T, path) in ((12, ramp_on), (16, trend), (30, knotted), (20, noisy))
+        @test_logs (:warn, fast_note) (:warn, fast_drift) go(T = T,
+            labour_reallocation = :partial, hire_speed = 4.0, fire_speed = 4.0, phil = path)
+        @test_logs min_level = Test.Logging.Warn go(T = T, labour_reallocation = :partial,
+            hire_speed = 0.3, fire_speed = 0.5, phil = path)
+    end
+    three = (s, t) -> s == s1 ? (t == 2 ? 1.05 : t == 5 ? 1.10 : t == 8 ? 1.15 : 1.0) : 1.0
+    @test_logs min_level = Test.Logging.Warn go(T = 14, labour_reallocation = :partial,
+        hire_speed = 0.3, fire_speed = 0.5, phil = three)
+    # one fast sector is reported beside slow ones elsewhere and a large gap the drift cannot move
+    fastlast(x) = [j == n ? 4.0 : j == 1 ? x : 0.3 for j in 1:n]
+    perm = (s, t) -> 1.01^(t - 1) * (s == s1 && t >= 2 ? 1.5 : 1.0)
+    @test_logs (:warn, fast_note) (:warn, fast_drift) go(T = 30,
+        labour_reallocation = :partial, hire_speed = fastlast(0.3), fire_speed = fastlast(0.3),
+        phil = (s, t) -> 1.01^(t - 1))
+    @test_logs (:warn, fast_note) (:warn, fast_drift) go(T = 30,
+        labour_reallocation = :partial, hire_speed = fastlast(0.0), fire_speed = fastlast(0.0),
+        phil = perm)
+    # a drift that only hires, steered, is not reported at slow speeds
+    logs, _ = Test.collect_test_logs(() -> go(T = 12, labour_reallocation = :partial,
+        hire_speed = 0.3, fire_speed = 0.0, phil = trend, debt_feedback = :path,
+        debt_interest = 0.02))
+    check_logs(logs; allow = AUTO_EMISSIONS)
+    # a small gap that reads its neighbours' drift is not reported at slow speeds
+    d1 = load_data(datadir("small_one_region"))
+    s1d = d1.sectors[1]
+    m1 = build(d1, ruleopts(labour_mobility = :cet, esub_lab_cet = 1.5))
+    @test_logs min_level = Test.Logging.Warn run_dynamics(m1, dynoff(n_periods = 7,
+        labour_reallocation = :partial, hire_speed = 0.3, fire_speed = 0.5,
+        phil = (s, t) -> s == s1d && 2 <= t <= 3 ? 1.2 : 1.0, pwm = (s, t) -> t >= 4 ? 1.6 : 1.0))
+    # a carbon price that levels off is not reported at slow speeds under the default anchor
+    mc = build(d, ModelOptions(labour_mobility = :cet, esub_lab_cet = 1.5, trade = :mrio,
+                               carbon = :tax))
+    pc = 0.0125 / maximum(d.co2 ./ d.x0)
+    @test_logs min_level = Test.Logging.Warn run_dynamics(mc, DynOptions(n_periods = 16,
+        labour_reallocation = :partial, hire_speed = 0.3, fire_speed = 0.5,
+        carbon_price = (s, t) -> pc * (min(t, 8) - 1)))
+    # a root's copies report no drift, and a period a guard refuses on them throws
+    rc = _root_copy!(deepcopy(_start_run(mm, dynoff(n_periods = 2))), Any[], Any[],
+                     dynoff(n_periods = 2), nothing)
+    @test rc.role === :copy && rc.report[] && !rc.nfa_update[]
+    # a run a guard stops reports the drift it read, and keeps the periods before the stop
+    pf = 0.025 / maximum(d.co2 ./ d.x0)
+    # a stop the receipts do not account for names only the fund
+    num = raw"[-\d.e+]+"
+    broke = Regex("^period 27: the consuming household of RoW has no income left to spend; " *
+                  "in period 26, the last accepted, its income after direct tax was $num " *
+                  "against $num in funds saved apart; depreciation_fund = :benchmark holds the " *
+                  "depreciation fund at replacement cost whatever the capital earns, and " *
+                  "depreciation_fund = :rental scales it with capital income; trajectory " *
+                  "truncated at period 26\$")
+    reset_model!(mc)
+    rb = test_warns(() -> run_dynamics(mc, DynOptions(n_periods = 30,
+        labour_reallocation = :partial, hire_speed = 4.0, fire_speed = 4.0,
+        carbon_price = (s, t) -> pf * (min(t, 8) - 1))), fast_note, fast_drift, broke,
+        FUNDS_NOTE)
+    @test maximum(rb.agg.period) == 26
+    @test rb.status.status[end] == REFUSED_STATUS
+    # and so does a run an error stops
+    failing = (s, t) -> t >= 12 ? error("the path fails at period 12") : ramp_on(s, t)
+    logs, _ = Test.collect_test_logs() do
+        @test_throws r"the path fails at period 12" go(T = 16, labour_reallocation = :partial,
+            hire_speed = 4.0, fire_speed = 4.0, phil = failing)
+    end
+    check_logs(logs, fast_note, fast_drift)
+    # a steered run names itself, its twin and its measurement copies, the copies once
+    opts = ModelOptions(labour_mobility = :cet, esub_lab_cet = 1.5)
+    fast(T; kw...) = dynoff(; n_periods = T, labour_reallocation = :partial, hire_speed = 4.0,
+                            fire_speed = 4.0, phil = shock, kw...)
+    steer = (; debt_feedback = :path, debt_interest = 0.02)
+    logs, _ = Test.collect_test_logs(() -> run_dynamics(build(d, opts), fast(8; steer...)))
+    said(re) = count(l -> l.level == Test.Logging.Warn && occursin(re, string(l.message)), logs)
+    @test said(r"drift of the run diverges") == 1
+    @test said(r"drift of the steering twin diverges") == 1
+    @test said(r"drift of a measurement copy diverges") == 1
+    drift(who) = Regex("^the sector labour share drift of $who diverges: ")
+    fast_note = r"^hire or fire speed at or above twice the labour transformation"
+    check_logs(logs, drift("the run"), drift("the steering twin"), drift("a measurement copy");
+               allow = (AUTO_EMISSIONS..., fast_note))
+    # a run stopped early reports its drift and its twin's
+    function stopped(fail!; kw...)
+        dc = _start_run(build(d, opts), fast(12; kw...))
+        foreach(t -> _period!(dc, t), 1:7)
+        return fail!(dc, _Carrier((; t = 8, ps = PeriodStat())), ITERATION_LIMIT)
+    end
+    noise = (AUTO_EMISSIONS..., fast_note, drift("a measurement copy"))
+    test_warns(() -> stopped(_period_record!), drift("the run"),
+               r"^period 8: ITERATION_LIMIT; trajectory truncated at period 7$"; allow = noise)
+    test_warns(() -> stopped(_period_record!; steer...), drift("the run"),
+               drift("the steering twin"),
+               r"^period 8: ITERATION_LIMIT; trajectory truncated at period 7$"; allow = noise)
+    test_warns(() -> stopped(_twin_failed!; steer...), drift("the run"),
+               drift("the steering twin"),
+               r"^period 8: the steer's unsteered twin, against which its gap is read, does not solve";
+               allow = noise)
+end
+
+@testset "the share drift's divergence watch" begin
+    # `moves` lists the periods where the exogenous paths change; `path` gives them instead
+    function watch(gs; hs = 0.5, fs = 0.5, moves = (),
+                   path = t -> [Float64(count(<=(t), moves))], w = _DriftWatch(1), j = 1)
+        for (t, g) in enumerate(gs)
+            _watch_drivers!(w, path(t), t)
+            _watch_gap!(w, j, g, t, hs, fs)
+        end
+        return w
+    end
+    events(gs; kw...) = length(_drift_events(watch(gs; kw...)))
+    # a hump rising while it slows, one sign flip as a shock ends, and a damped swing are quiet
+    @test events([0, 0.01, 0.015, 0.017, 0.016, 0.012]) == 0
+    @test events([0, -0.05, -0.04, 0.02, 0.018, 0.015]) == 0
+    @test events([0, -0.05, 0.04, -0.03, 0.02, -0.01]) == 0
+    # unslowed one-sign growth, linear included, and swings wider than their sign's last are events
+    grow = [0, 0.01, 0.02, 0.04, 0.08]
+    swing = [0, 0.01, -0.012, 0.014, -0.017, 0.02]
+    @test events(grow) == 2
+    @test events([0, 0.01, 0.02, 0.03, 0.04]) == 2
+    @test events(swing) == 2
+    # after a large swing, smaller swings that widen are judged against their own
+    @test events([0, 0.05, -0.04, 0.01, -0.012, 0.014, -0.017, 0.02]) == 2
+    # none where the gap's sign has no speed, or the gap is too small to read
+    @test events(grow; hs = 0.0) == 0
+    @test events(swing; hs = 0.0, fs = 0.0) == 0
+    @test events(swing; fs = 0.0) == 1
+    @test events(1e-6 .* grow) == 0
+    # a hump whose rise first quickens is dropped once it turns
+    @test events([0, 0.01, 0.025, 0.045, 0.05, 0.04, 0.02]) == 0
+    # a gap that recovers after a dip is not growth
+    @test events([0, 0.05, 0.04, 0.045, 0.046]) == 0
+    # a swing is judged against one before it only where that one cleared the floor
+    @test events([-1e-13, 0.05, 0.04, -0.01, -0.004, 0.001]) == 0
+    @test events([0, 1e-7, -1e-7, 0.05, 0.03, -0.006, -0.002, 0.0008]) == 0
+    @test events([0, 1e-4, -1e-4, 0.05, 0.03, -0.006, -0.002, 0.0008]) == 0
+    # the floor is the run's largest gap, in any sector and at any period
+    for gs in (0.1 .* grow, swing)
+        w = _DriftWatch(2)
+        _watch_gap!(w, 2, 1.0, 2, 0.5, 0.5)
+        @test isempty(_drift_events(watch(gs; w)))
+        w = watch(gs; w = _DriftWatch(2))
+        @test !isempty(_drift_events(w))
+        _watch_gap!(w, 2, 1.0, 9, 0.5, 0.5)
+        @test isempty(_drift_events(w))
+    end
+    # neither rule reads across a change in the exogenous paths
+    @test events(grow; moves = (5,)) == 1
+    @test events(grow; moves = (4,)) == 0
+    @test events(swing; moves = (4,)) == 0
+    @test events([0, -0.0081, 0.0021, 0.0018, -0.0496, -0.0367, 0.0237, 0.02]) == 1
+    @test events([0, -0.0081, 0.0021, 0.0018, -0.0496, -0.0367, 0.0237, 0.02];
+                 moves = (2, 3, 5, 7)) == 0
+    # gaps gs read at probe gain r; `still` holds the paths, else they move every period
+    function probed(gs, r; hs = 0.5, fs = 0.5, still = false, read = t -> true)
+        w = _DriftWatch(1)
+        gain = r isa Number ? (t -> r) : r
+        for (t, g) in enumerate(gs)
+            w.probed = read(t) ? t : 0
+            w.first[1], w.probe[1] = g, g - (gain(t) - 1) * (t > 1 ? gs[t - 1] : 0.0)
+            _watch_drivers!(w, [still ? 0.0 : Float64(t)], t)
+            _watch_gain!(w, 1, g, t, hs, fs)
+            _watch_gap!(w, 1, g, t, hs, fs)
+        end
+        return length(_drift_events(w))
+    end
+    # gaps the drift carries with gain r a period, each forced by `step`
+    ar(r, n; step = t -> 0.001) = foldl((g, t) -> push!(g, r * g[end] + step(t)), 2:n;
+                                        init = [0.0])
+    # a four-period mean gain past the margin is reported, in either sign
+    @test probed(ar(-1.1, 12), -1.1) == 5
+    @test probed(ar(1.1, 12), 1.1) == 6
+    @test probed(ar(-1.06, 16), -1.06) == 7
+    @test probed(ar(-1.04, 16), -1.04) == 0
+    # a damped loop is not, though the paths force its gaps to swing ever wider
+    @test probed(ar(-0.9, 16), -0.9) == 0
+    @test probed(ar(0.9, 16), 0.9) == 0
+    @test probed(ar(-0.7, 14; step = t -> 0.001 * t * (-1)^t), -0.7) == 0
+    # gains of either sign compound over the window
+    mixed(t) = iseven(t) ? -1.5 : 0.8
+    gm = foldl((g, t) -> push!(g, mixed(t) * g[end] + 0.001), 2:12; init = [0.0])
+    @test probed(gm, mixed) == 7
+    @test probed(gm, t -> iseven(t) ? -1.1 : 0.8) == 0
+    # a window is sized by its smallest gap, which must clear the run's floor
+    @test probed([0, 0.001, -0.0011, 0.00121, -0.00133, 0.1, -0.11, 0.121, -0.133], -1.1) == 0
+    # and so is the window's last
+    @test probed([0, 0.1, -0.11, 0.12, -0.005, 0.0], -1.1) == 0
+    # nor where the gap's sign has no speed, the gap is too small to read, or a reading is missing
+    @test probed(ar(-1.1, 12), -1.1; fs = 0.0) == 0
+    @test probed(1e-4 .* ar(-1.1, 12), -1.1) == 0
+    @test probed(ar(-1.1, 12), -1.1; read = t -> isodd(t)) == 0
+    # a gain that turns high in the last readings is judged on all four
+    @test probed(ar(-1.1, 12), t -> t <= 9 ? -0.5 : -1.3) == 0
+    # growth under still paths is an event whatever the probe's gain
+    @test probed(grow, 0.9; still = true) == 2
+    @test probed(grow, 1.2; still = true) == 2
+    @test probed(grow, -3.0; still = true) == 2
+    # a gap beside one five times its size in its region and period is spillover
+    function beside(k, n; regions = (1, 1), still = false, nofire = false)
+        w = _DriftWatch(2, 2)
+        gs = (ar(-1.1, n), k .* (nofire ? -abs.(ar(-0.5, n)) : ar(-0.5, n)))
+        for t in 1:n
+            w.probed = t
+            _watch_drivers!(w, [Float64(t)], t)
+            for j in 1:2
+                g, r = gs[j], j == 1 ? -1.1 : -0.5
+                h = j == 2 && still ? 0.0 : 0.5
+                f = j == 2 && (still || nofire) ? 0.0 : 0.5
+                w.first[j], w.probe[j] = g[t], g[t] - (r - 1) * (t > 1 ? g[t - 1] : 0.0)
+                _watch_gain!(w, j, g[t], t, h, f, regions[j])
+                _watch_gap!(w, j, g[t], t, h, f)
+            end
+        end
+        return length(_drift_events(w))
+    end
+    @test beside(5.0, 12) == 0
+    @test beside(1.0, 12) == 5
+    # nor beside one in another region (only the run's floor limits it) or one the drift never moves
+    @test beside(5.0, 12; regions = (1, 2)) == 1
+    @test beside(3.0, 12; still = true) == 5
+    @test beside(30.0, 12; regions = (1, 2), still = true) == 5
+    # a neighbour that only hires still counts
+    @test beside(5.0, 12; nofire = true) == 0
+    @test beside(30.0, 12; regions = (1, 2), nofire = true) == 0
+    # a path that moves by rounding alone is still, one that moves to or from Inf is not
+    @test events(grow; path = t -> [t < 3 ? Inf : 1.2]) == events(grow; moves = (3,))
+    @test events(grow; path = t -> [0.3, 0.3 + (iseven(t) ? eps(0.3) : 0.0)]) == 2
+    @test events(grow; path = t -> [0.3, 0.3 + (iseven(t) ? 1e-9 : 0.0)]) == 0
+    # the report names the run and counts its events, once
+    dc(role, report = Ref(false)) = (; partial = true, watch = watch(grow), role, report,
+                                     S = ["s"])
+    tw = dc(:twin)
+    @test_logs (:warn,
+        r"steering twin diverges: 2 event\(s\) in 1 sector\(s\), the first in s at period 4"
+    ) _drift_report(tw)
+    @test_logs _drift_report(tw)
+    @test_logs (:warn, r"drift of the run diverges") _drift_report(dc(:main))
+    # the copies of one measurement warn once between them, those of another again
+    tok = Ref(false)
+    @test_logs (:warn, r"drift of a measurement copy diverges") _drift_report(dc(:copy, tok))
+    @test_logs _drift_report(dc(:copy, tok))
+    @test_logs (:warn, r"drift of a measurement copy diverges") _drift_report(dc(:copy))
 end
 
 @testset "homogeneity of the within-period system" begin
     # WINT is degree zero, so within a period the criterion is sigma = 1 alone
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     # the realised rule is a nominal level, so the real deficit keeps the system homogeneous
     mm = build(d, ModelOptions(deficit_closure = :real))
     out() = [value(mm.m[:Y][s]) for s in d.sectors]
@@ -74,12 +346,15 @@ end
         fix(mm.m[:PFX], 1.0)
         return maximum(abs.(y1 .- y0))
     end
-    for lc in (LabourClosure(), real_wage_curve(), fixed_real_wage())
+    for lc in (LabourClosure(), real_wage_curve(), fixed_real_wage(), phillips_real())
         @test dev(lc) < 1e-8
     end
-    for lc in (fixed_nominal_wage(), nominal_wage_curve())
+    for lc in (fixed_nominal_wage(), nominal_wage_curve(), phillips_nominal())
         @test dev(lc) > 1e-4
     end
+    pn = phillips_nominal(alpha = 0.4)
+    @test (pn.alpha, pn.beta, pn.gamma, pn.sigma) == (0.4, WAGE_BETA_DEFAULT, 0.0, 0.0)
+    @test phillips_nominal().alpha == PHILLIPS_ALPHA_DEFAULT
     # value() reports the last solve, so the restore is proved by a fresh run
     reset_model!(mm)
     set_labour!(mm, LabourClosure())
@@ -87,7 +362,7 @@ end
 end
 
 @testset "wage-intercept and exchange-price paths" begin
-    d = load_data(datadir("tiny2"))
+    d = load_data(datadir("small_borrower"))
     RA, RB = d.regions
     shift(x) = (r, k, t) -> r == RA && t >= 2 ? x : 1.0
     go(lc, dyn; kw...) = run_dynamics(build(d, ModelOptions(; labour = lc, kw...)), dyn)
@@ -162,11 +437,9 @@ end
     rb = run_dynamics(build(d, mopt()), dynoff(n_periods = 3))
     @test all(isapprox.(rb.sectoral.output, 1.0; atol = 1e-6))
     @test isapprox(rb.regional.heads[1:length(Rg)], heads0; rtol = 1e-6)
-    if hasfixture("tiny")
-        rt = run_dynamics(build(load_data(datadir("tiny")), ModelOptions()),
-                          dynoff(n_periods = 1))
-        @test all(iszero, rt.regional.heads)    # no heads in the legacy schema
-    end
+    rt = run_dynamics(build(load_data(datadir("small_one_region")), ModelOptions()),
+                      dynoff(n_periods = 1))
+    @test all(iszero, rt.regional.heads)    # the table carries no heads
 
     # :by_skill, zero shocks: replication, URS at ur0 per (region, skill)
     @test !_same_opts(mopt(), mopt(labour_slack = :by_skill))
@@ -238,7 +511,6 @@ end
 
 @testset "per-region ur0 and the wage-setting deflator" begin
     dp = load_data(datadir("example_small"))
-    dt = load_data(datadir("tiny"))
     u = [0.031, 0.084, 0.06]                       # RegionA, RegionB, RoW
     @test dp.regions == ["RegionA", "RegionB", "RoW"]
 
@@ -251,11 +523,12 @@ end
                       ModelOptions(trade = :mrio, labour = LabourClosure(ur0 = u)))
 
     # ur0 sizes the response: the same shock at a higher benchmark rate costs more jobs
+    dt = load_data(datadir("small_one_region"))
     shock = dynoff(n_periods = 4, epsilon = (r, t) -> 2 <= t <= 3 ? 0.6 : 0.0,
                    closure = Dict(dt.regions[1] => :scarred))
     loss(x) = (e = run_dynamics(build(dt, ruleopts(labour = LabourClosure(ur0 = x))),
                                 shock).regional.employment; 1 - minimum(e) / e[1])
-    hasfixture("tiny") && @test loss(0.084) > 1.5 * loss(0.031)
+    @test loss(0.084) > 1.4 * loss(0.031)
 
     # a (region, skill) matrix keys both axes
     de = load_data(datadir("example_big"))
@@ -273,29 +546,29 @@ end
     @test isapprox(rm.regional.heads, rf.regional.heads; rtol = 1e-9)
 
     # the deflator: :consumer_price replicates, and is a distinct model
-    mc = build(dt, ModelOptions(labour = LabourClosure(deflator = :consumer_price)))
+    mc = build(dp, ModelOptions(labour = LabourClosure(deflator = :consumer_price)))
     @test all(isapprox.(run_dynamics(mc, dynoff(n_periods = 2)).sectoral.output, 1.0;
                         atol = 1e-8))
     @test !_same_opts(ModelOptions(),
                       ModelOptions(labour = LabourClosure(deflator = :consumer_price)))
 
     # under les the consumer price is a third index again, and still replicates
-    dl = load_data(datadir("tiny"), les = true)
-    ml = build(dl, ModelOptions(les = true,
-                                labour = LabourClosure(deflator = :consumer_price)))
+    dl = load_data(datadir("example_small"), les = true)
+    ml = build(dl, ModelOptions(les = true, labour = LabourClosure(deflator = :consumer_price)))
     @test all(isapprox.(run_dynamics(ml, dynoff(n_periods = 2)).sectoral.output, 1.0;
                         atol = 1e-8))
 
     # a VAT-financed consolidation reaches wage setting only under :consumer_price
-    vat(defl) = (m = build(dt, ModelOptions(fiscal = :balanced, fiscal_instrument = :tc,
-                                       labour = LabourClosure(deflator = defl)));
-                 s = run_dynamics(m, dynoff(n_periods = 3,
-                        gdef_path = (r, t) -> t >= 2 ? 0.0 : dt.govdef0)).regional;
-                 s.unemployment[end] - s.unemployment[1])
+    own(s, c) = s[s.region .== dp.regions[1], c]
+    vat(defl) = (m = build(dp, ModelOptions(fiscal = :balanced, fiscal_instrument = :tc,
+                                            labour = LabourClosure(deflator = defl)));
+                 s = own(run_dynamics(m, dynoff(n_periods = 3,
+                        gdef_path = (r, t) -> t >= 2 ? 0.0 : dp.govdef0)).regional, :unemployment);
+                 s[end] - s[1])
     @test vat(:consumer_price) > 3 * abs(vat(:cpi))     # dearer basket, higher wage claims
 
     # the deflator also enters the wage-intercept recursion, which needs alpha > 0
-    lag(defl) = run_dynamics(build(dt, ModelOptions(labour = LabourClosure(alpha = 0.5,
+    lag(defl) = run_dynamics(build(dp, ModelOptions(labour = LabourClosure(alpha = 0.5,
                                        gamma = 1.0, deflator = defl))),
                              dynoff(n_periods = 4,
                                     epsilon = (r, t) -> 2 <= t <= 3 ? 0.6 : 0.0)
@@ -303,7 +576,7 @@ end
     @test !isapprox(lag(:cpi), lag(:consumer_price); atol = 1e-6)
 
     # gamma reaches the model only through the lagged deflator, so it must move the path
-    wint(g) = run_dynamics(build(dt, ModelOptions(labour = LabourClosure(alpha = 0.5,
+    wint(g) = run_dynamics(build(dp, ModelOptions(labour = LabourClosure(alpha = 0.5,
                                    gamma = g, deflator = :consumer_price))),
                            dynoff(n_periods = 4,
                                   epsilon = (r, t) -> 2 <= t <= 3 ? 0.6 : 0.0)
@@ -311,14 +584,14 @@ end
     @test !isapprox(wint(0.0), wint(1.0); atol = 1e-6)
 
     # the frame carries both candidate deflators, so either wage curve can be reproduced
-    rw = run_dynamics(build(dt, ModelOptions(labour = LabourClosure(
+    rw = run_dynamics(build(dp, ModelOptions(labour = LabourClosure(
                                 deflator = :consumer_price))),
                       dynoff(n_periods = 3,
                              epsilon = (r, t) -> t == 2 ? 0.6 : 0.0)).regional
     @test !isapprox(rw.consumer_price, rw.cpi; atol = 1e-6)
 
     # both are structural: a built model refuses either
-    ms = build(dt, ModelOptions())
+    ms = build(dp, ModelOptions())
     @test_throws Refusal set_labour!(ms, LabourClosure(ur0 = 0.07))
     @test_throws Refusal set_labour!(ms, LabourClosure(deflator = :consumer_price))
 
@@ -341,21 +614,21 @@ end
     end
 
     # error paths
-    @test_throws Refusal build(dt, ModelOptions(labour = LabourClosure(ur0 = :data)))
+    @test_throws Refusal build(dp, ModelOptions(labour = LabourClosure(ur0 = :data)))
     @test_throws Refusal build(dp, ModelOptions(trade = :mrio,
         labour = LabourClosure(ur0 = [0.05, 0.05])))     # per-region, wrong length
-    @test_throws Refusal build(dt, ModelOptions(labour = LabourClosure(ur0 = 0.0)))
-    @test_throws Refusal build(dt, ModelOptions(labour = LabourClosure(ur0 = 1.0)))
-    @test_throws Refusal build(dt,
+    @test_throws Refusal build(dp, ModelOptions(labour = LabourClosure(ur0 = 0.0)))
+    @test_throws Refusal build(dp, ModelOptions(labour = LabourClosure(ur0 = 1.0)))
+    @test_throws Refusal build(dp,
         ModelOptions(labour = LabourClosure(ur0 = :nonsense)))
     @test_throws Refusal build(dp, ModelOptions(trade = :mrio,   # wrong size
         labour = LabourClosure(ur0 = [0.05 0.05 0.05; 0.05 0.05 0.05])))
-    @test_throws Refusal build(dt,
+    @test_throws Refusal build(dp,
         ModelOptions(labour = LabourClosure(deflator = :nope)))
     for bad in (LabourClosure(alpha = -0.1), LabourClosure(alpha = 1.5),
                 LabourClosure(beta = -0.1), LabourClosure(gamma = 2.0),
                 LabourClosure(sigma = -1.0))
-        @test_throws Refusal build(dt, ModelOptions(labour = bad))
+        @test_throws Refusal build(dp, ModelOptions(labour = bad))
         @test_throws Refusal set_labour!(ms, bad)
     end
     @test_throws Refusal build(dp, ModelOptions(trade = :mrio,
@@ -365,9 +638,9 @@ end
         labour = LabourClosure(ur0 = [0.03 0.05 0.08; 0.03 0.05 0.08; 0.03 0.05 0.08])))
 end
 
-hasfixture("tiny") && @testset "labour market block" begin
-    d1 = load_data(datadir("tiny"))
-    d2 = load_data(datadir("tiny2"))
+@testset "labour market block" begin
+    d1 = load_data(datadir("small_one_region"))
+    d2 = load_data(datadir("small_open"))    # on example_small RoW takes RegionA's migrants
     r0 = d1.regions[1]
     RA, RB = d2.regions
     remp(res, r) = res.regional[res.regional.region .== r, :employment]
@@ -402,9 +675,10 @@ hasfixture("tiny") && @testset "labour market block" begin
     @test value(mpr.m[:PART][r0]) < 0.9997
     @test remp(rer, r0)[end] < 0.9998 * remp(rfr, r0)[end]
     # per-tier participation: on one tier it is the regional form, and a tier shock moves its own
-    dg = load_data(datadir("tiny"); skill_groups = ["all" => SKILLS])
-    rge = run_dynamics(build(dg, ModelOptions(skills = true, participation = :elastic)), eps1)
-    rgk = run_dynamics(build(dg, ModelOptions(skills = true, participation = :by_skill)), eps1)
+    dg = load_data(datadir("small_one_region"); skill_groups = ["all" => SKILLS])
+    og(p) = ModelOptions(skills = true, participation = p)
+    rge = run_dynamics(build(dg, og(:elastic)), eps1)
+    rgk = run_dynamics(build(dg, og(:by_skill)), eps1)
     @test rgk.regional.employment ≈ rge.regional.employment rtol = 1e-10
     mk = build(d1, ModelOptions(skills = true, participation = :by_skill))
     partk(mm) = [value(mm.m[:PART][r0, k]) for k in d1.skills]
@@ -414,7 +688,8 @@ hasfixture("tiny") && @testset "labour market block" begin
     reset_model!(mk)
     run_dynamics(mk, dynoff(n_periods = 3,
         phils = (s, k, t) -> t >= 2 && k == d1.skills[end] ? 0.9 : 1.0))
-    @test argmax(abs.(partk(mk) .- 1)) == length(d1.skills)
+    p = partk(mk)
+    @test p[end] < 1 - 1e-3 && all(p[1:end-1] .> 1)
 
     # sectoral CET labour: one wage at benchmark, dispersed under a sector-specific shock
     @test !_same_opts(ModelOptions(), ModelOptions(labour_mobility = :cet))
@@ -437,10 +712,7 @@ hasfixture("tiny") && @testset "labour market block" begin
     philA = (s, t) -> s in sA && t >= 2 ? 1.1 : 1.0
     mig(np; kw...) = dynoff(; n_periods = np, migration = :flow,
         mig_wage_elast = 0.05, mig_ur_elast = 0.05, kw...)
-    # migration weights the pool by persons, which tiny2 lacks; heads equal to the wage bill
-    d2h = load_data(fixture_with("tiny2", md -> nothing;
-        frame! = df -> foreach(t -> df[!, "emp_$t"] = df[!, "l0_$t"], SKILLS)))
-    m2 = build(d2h, ModelOptions())
+    m2 = build(d2, ModelOptions())
     rr = run_dynamics(m2, mig(3))
     @test all(isapprox.(rr.sectoral.output, 1.0; atol = 1e-6))
     @test all(isapprox.(rr.agg.gdp, 1.0; atol = 1e-6))
@@ -457,7 +729,7 @@ hasfixture("tiny") && @testset "labour market block" begin
     @test remp(ri, RA)[end] > 1.01 * remp(ri, RA)[1]
 
     # per-skill migration on per-skill wages, composed with skills x sectoral CET
-    ms = build(d2h, ModelOptions(skills = true, labour_mobility = :cet))
+    ms = build(d2, ModelOptions(skills = true, labour_mobility = :cet))
     rs = run_dynamics(ms, dynoff(n_periods = 3, migration = :by_skill,
         mig_wage_elast = 0.05, mig_ur_elast = 0.05))
     @test all(isapprox.(rs.sectoral.output, 1.0; atol = 1e-6))
@@ -508,19 +780,16 @@ end
     rl = run_dynamics(mm, dynoff(n_periods = 2))
     @test all(isapprox.(rl.sectoral.output, 1.0; atol = 1e-6))
     @test all(isapprox.(rl.agg.gdp, 1.0; atol = 1e-6))
-    if hasfixture("tiny2")
-        d2 = load_data(datadir("tiny2"))
-        elm = [0.5 1.0 1.5; 2.0 2.5 3.0]
-        ms = build(d2, ModelOptions(skills = true, labour_mobility = :cet,
-                                    esub_lab_cet = elm))
-        @test [value(MPSGE.elasticity(ms.m[:LT][i], :t)) for i in 1:6] == vec(elm')
-        # a bare skill vector keys the tiers under labour_axis = :skill
-        mk = build(d2, ModelOptions(skills = true, labour_mobility = :cet,
-                                    esub_lab_cet = [0.5, 1.0, 1.5],
-                                    labour = LabourClosure(labour_axis = :skill)))
-        @test [value(MPSGE.elasticity(mk.m[:LT][i], :t)) for i in 1:6] ==
-              [0.5, 1.0, 1.5, 0.5, 1.0, 1.5]
-    end
+    elm = [0.5 1.0 1.5; 2.0 2.5 3.0; 1.2 1.4 1.6]
+    ms = build(dp, ModelOptions(trade = :mrio, skills = true, labour_mobility = :cet,
+                                esub_lab_cet = elm))
+    @test [value(MPSGE.elasticity(ms.m[:LT][i], :t)) for i in 1:9] == vec(elm')
+    # a bare skill vector keys the tiers under labour_axis = :skill
+    mk = build(dp, ModelOptions(trade = :mrio, skills = true, labour_mobility = :cet,
+                                esub_lab_cet = [0.5, 1.0, 1.5],
+                                labour = LabourClosure(labour_axis = :skill)))
+    @test [value(MPSGE.elasticity(mk.m[:LT][i], :t)) for i in 1:9] ==
+          repeat([0.5, 1.0, 1.5], 3)
     @test_throws Refusal build(dp, ModelOptions(trade = :mrio,
         labour_mobility = :cet, esub_lab_cet = [1.0, 2.0]))
     @test_throws Refusal build(dp, ModelOptions(trade = :mrio,
@@ -599,11 +868,10 @@ end
         income_tax_rate = :nope))
     @test_throws Refusal run_dynamics(me, dynoff(n_periods = 2,
         income_tax_rate = 1.5))
-    dt = load_data(datadir("tiny"))
-    @test_throws Refusal run_dynamics(build(dt, ModelOptions()),
+    dp = load_data(datadir("example_small"))
+    @test_throws Refusal run_dynamics(build(dp, ModelOptions()),
         dynoff(n_periods = 2, income_tax_rate = :data))
 
-    dp = load_data(datadir("example_small"))
     mm = build(dp, ModelOptions(trade = :mrio, labour = real_wage_curve()))
     rs = run_dynamics(mm, dynoff(n_periods = 3, migration = :flow,
         mig_wage_elast = 0.05, mig_ur_elast = 0.05,
@@ -622,10 +890,10 @@ end
         epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.2 : 0.0))
 end
 
-hasfixture("prod_tiny_ext") && @testset "migration conserves persons in the pool" begin
-    d = load_data(datadir("prod_tiny_ext"))
+@testset "migration conserves persons in the pool" begin
+    d = load_data(datadir("example_small"))
     R, K = length(d.regions), length(SKILLS)
-    U = [0.03 0.06 0.09; 0.08 0.05 0.04]
+    U = [0.03 0.06 0.09; 0.08 0.05 0.04; 0.05 0.07 0.06]
     mm = build(d, ModelOptions(skills = true, labour_slack = :by_skill,
                                labour = LabourClosure(ur0 = U)))
     S1 = Set(d.sectors[sectors_in(d, 1)])
@@ -641,17 +909,18 @@ hasfixture("prod_tiny_ext") && @testset "migration conserves persons in the pool
     n0 = h ./ (1 .- U)
     @test all(isapprox(sum(n0[:, k] .* P[:, k]), sum(n0[:, k]); rtol = 1e-10) for k in 1:K)
     @test !all(isapprox(sum(h[:, k] .* P[:, k]), sum(h[:, k]); rtol = 1e-10) for k in 1:K)
-    @test_throws r"carries none" run_dynamics(build(load_data(datadir("tiny2")), ModelOptions()),
+    @test_throws r"carries none" run_dynamics(build(load_data(datadir("small_borrower")),
+                                                    ModelOptions()),
         dynoff(n_periods = 2, migration = :flow, mig_wage_elast = 0.05))
 end
 
 @testset "payroll-tax wedge" begin
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("small_one_region"))
     dp = load_data(datadir("example_small"))
     de = load_data(datadir("example_big"))
     r0 = dt.regions[1]
 
-    # observed rates ride the schema metadata; legacy fixtures carry none
+    # observed rates ride the schema metadata
     for (r, v) in (("RegionB", 0.32087), ("RegionA", 0.32065), ("RegionC", 0.11575))
         @test de.pay_tax_rate_r[findfirst(==(r), de.regions)] ≈ v atol = 1e-5
     end
@@ -672,7 +941,7 @@ end
     @test value(m0.m[:GDEF]) - value(mp.m[:GDEF]) ≈ take rtol = 1e-8
     tyrev = sum(value(mp.m[:ty][s]) * value(mp.m[:PD][s]) * dt.x0[j] *
                 value(mp.m[:Y][s]) for (j, s) in enumerate(dt.sectors))
-    hasfixture("tiny") && @test value(mp.m[:GOVT]) ≈ value(mp.m[:GDEF]) + tyrev +
+    @test value(mp.m[:GOVT]) ≈ value(mp.m[:GDEF]) + tyrev +
           dt.tc0[1] * value(mp.m[:CBUD][r0]) + take rtol = 1e-8
     # rule income is take-home: labour income scaled, profits untouched
     @test rp.regional.income[1] / rb.regional.income[1] ≈
@@ -738,7 +1007,7 @@ end
     @test pl / cpi < 0.99                 # take-home wage falls in real terms
     @test pl * (1 + tau) / cpi > 1.01     # gross labour cost rises in real terms
     @test value(mz.m[:UR][r0]) > UR0_DEFAULT + 0.01
-    hasfixture("tiny") && @test rz.agg.government[2] < 1.02 && rz.agg.government[2] > 0.93
+    @test rz.agg.government[2] < 1.02 && rz.agg.government[2] > 0.93
     rec = tau * pl * sum(dt.l0) * value(mz.m[:LSC][r0]) *
           (1 - value(mz.m[:UR][r0])) / (1 - UR0_DEFAULT)
     @test rec > 0                          # receipts reach the government
@@ -765,17 +1034,18 @@ end
 @testset "the observed-rate substitutions announce themselves" begin
     de = load_data(datadir("example_big"))       # RoW carries none of the four rates
     iopt = (trade = :mrio, public_agents = :regional)
-    @test_logs (:warn, r"ur0 = :data: no observed rate") match_mode = :any begin
+    @test_logs (:warn, r"^ur0 = :data: no observed rate for RoW;") begin
         build(de, ModelOptions(; iopt..., labour = LabourClosure(ur0 = :data)))
     end
-    @test_logs (:warn, r"payroll_tax = :data: no observed rate") match_mode = :any begin
+    test_warns(r"^payroll_tax = :data: no observed rate for RoW;",
+               r"^benefit_share = :data: no observed benefits for RoW;") do
         build(de, ModelOptions(; iopt..., payroll_tax = :data))
     end
-    @test_logs (:warn, r"savings_source = :data: no observed rate") match_mode = :any begin
+    test_warns(r"^savings_source = :data: no observed rate for RoW;"; allow = LOAD_NOTES) do
         load_data(datadir("example_big"); savings_source = :data)
     end
     mi = build(de, ModelOptions(; iopt...))
-    @test_logs (:warn, r"income_tax_rate = :data: no observed rate") match_mode = :any begin
+    @test_logs (:warn, r"^income_tax_rate = :data: no observed rate for RoW;") begin
         run_dynamics(mi, dynoff(n_periods = 2, income_tax_rate = :data))
     end
 end
@@ -818,7 +1088,7 @@ end
 end
 
 @testset "the unemployment rate is bounded above" begin
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("small_one_region"))
     dp = load_data(datadir("example_small"))
     ub(v) = upper_bound(MPSGE.get_variable(v))
     m1 = build(dt, ModelOptions())
@@ -831,7 +1101,7 @@ end
     r = run_dynamics(m1, dynoff(n_periods = 3, epsilon = (rr, t) -> t >= 2 ? 0.99 : 0.0))
     ur = r.regional.unemployment
     @test isapprox(ur[1], m1.u0[1, 1]; atol = 1e-6)   # the benchmark rate replicates
-    hasfixture("tiny") && @test maximum(ur) > 1.5 * ur[1]   # and the shock drives it well above
+    @test maximum(ur) > 1.5 * ur[1]   # and the shock drives it well above
     @test maximum(ur) < 0.5 * (1 - UR_FLOOR)
 end
 
@@ -1013,23 +1283,25 @@ end
     @test dw(hp)[1] ≈ sum(de.hours0_skill[J, :])
     @test_throws Refusal build(de, ModelOptions(trade = :mrio,
         labour_mobility = :cet, heads_basis = :demand))
-    @test_throws r"no such tier" build(load_data(datadir("tiny")),
+    @test_throws r"no such tier" build(load_data(datadir("small_one_region")),
         ModelOptions(heads_basis = :demand_billed))
     # the substitution can be refused rather than accepted
     @test_throws Refusal build(de, ModelOptions(trade = :mrio,
         labour = LabourClosure(ur0 = :data, ur0_missing = :error)))
 end
 
-hasfixture("tiny") && @testset "income-tax wedge in wage setting" begin
-    d = load_data(datadir("tiny"))
+@testset "income-tax wedge in wage setting" begin
+    d = load_data(datadir("example_small"))
+    r1 = d.regions[1]
+    at(s, c, t) = s.regional[(s.regional.region .== r1) .& (s.regional.period .== t), c][1]
     wl = LabourClosure(wedge = :income_tax)
     mw = build(d, ModelOptions(income_tax = 0.2, labour = wl))
     r0 = run_dynamics(mw, dynoff(n_periods = 2))
     # at the benchmark rate the wedge is unity and the benchmark replicates
     @test all(r0.agg.gdp .== 1.0) || all(isapprox.(r0.agg.gdp, 1.0; atol = 1e-6))
-    @test value(mw.m[:TAXW]["Region0"]) == 1.0
+    @test value(mw.m[:TAXW][r1]) == 1.0
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0,
-                 closure = Dict("Region0" => :scarred))
+                 closure = Dict(r1 => :scarred))
     ra = run_dynamics(build(d, ruleopts(labour = wl)), shk)
     rb = run_dynamics(build(d, ruleopts()), shk)
     @test isapprox(ra.agg.gdp, rb.agg.gdp; rtol = 1e-9)   # no tax, no wedge
@@ -1038,21 +1310,20 @@ hasfixture("tiny") && @testset "income-tax wedge in wage setting" begin
     mh = build(d, ModelOptions(income_tax = 0.2, labour = wl))
     rh = run_dynamics(mh, hike)
     rn = run_dynamics(build(d, ModelOptions(income_tax = 0.2)), hike)
-    @test value(mh.m[:TAXW]["Region0"]) == (1 - 0.3) / (1 - 0.2)
-    @test rh.regional.unemployment[2] > 1.5 * rn.regional.unemployment[2]
-    @test rh.regional.wage[2] > rn.regional.wage[2]
+    @test value(mh.m[:TAXW][r1]) == (1 - 0.3) / (1 - 0.2)
+    @test at(rh, :unemployment, 2) > 1.5 * at(rn, :unemployment, 2)
+    @test at(rh, :wage, 2) > at(rn, :wage, 2)
     # the fiscal income-tax instrument's implied rate reaches the wedge
-    gshk(o) = run_dynamics(build(d, o),
-        dynoff(n_periods = 3, gdef_path = (r, t) -> t >= 2 ? -0.5 * d.govdef0 : 0.0))
-    co = ruleopts(income_tax = 0.2, fiscal = :balanced,
-                  fiscal_instrument = :income_tax)
+    dt = load_data(datadir("small_one_region"))
+    gshk(o) = run_dynamics(build(dt, o),
+        dynoff(n_periods = 3, gdef_path = (r, t) -> t >= 2 ? -0.5 * dt.govdef0 : 0.0))
+    co = ruleopts(income_tax = 0.2, fiscal = :balanced, fiscal_instrument = :income_tax)
     go = gshk(co)
     gw = gshk(ruleopts(income_tax = 0.2, fiscal = :balanced,
                        fiscal_instrument = :income_tax, labour = wl))
-    @test gw.regional.unemployment[3] > 1.1 * go.regional.unemployment[3]
+    @test at(gw, :unemployment, 3) > 1.1 * at(go, :unemployment, 3)
     @test_throws Refusal set_labour!(build(d, ModelOptions()), wl)
-    @test_throws Refusal build(d, ModelOptions(
-        labour = LabourClosure(wedge = :nope)))
+    @test_throws Refusal build(d, ModelOptions(labour = LabourClosure(wedge = :nope)))
 end
 
 @testset "labour augmentation can be skill-specific" begin
@@ -1082,7 +1353,7 @@ end
 end
 
 @testset "productivity_form sets how a productivity enters the leg" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     fl, fk = 1.1, 0.95
     shk = dynoff(n_periods = 2, phil = (s, t) -> t >= 2 ? fl : 1.0,
                  phik = (s, t) -> t >= 2 ? fk : 1.0)
@@ -1300,4 +1571,413 @@ end
     @test "unemployment_pp_mean" in names(bs) && "wage_mean" in names(bs)
     ef = compare_to_baseline(res, res; frame = :skill)
     @test names(ef)[2:3] == ["region", "skill"] && nrow(ef) == nrow(res.skill) && all(ef.wage .== 0)
+end
+
+const UF_SKILL = (trade = :mrio, skills = true, labour_slack = :by_skill)
+uf_boom() = dynoff(n_periods = 3, epsilon = (r, t) -> r == "RegionA" && t >= 2 ? -0.3 : 0.0)
+uf_lb(v) = lower_bound(MPSGE.get_variable(v))
+uf_vars(mm) = mm.opts.labour_slack == :by_skill ?
+    [mm.m[:URS][r, k] for r in mm.d.regions if _behavioural(mm, r) for k in mm.d.skills] :
+    [mm.m[:UR][r] for r in mm.d.regions if _behavioural(mm, r)]
+"Wage-curve wage at the solved unemployment rate, per tier under :by_skill."
+function uf_curve(mm, r)
+    M, ri = mm.m, findfirst(==(r), mm.d.regions)
+    mm.opts.labour_slack == :by_skill || return [value(M[:WINT][r]) *
+        wage_deflator(mm, r)^value(M[:SIGMA][r]) *
+        (value(M[:UR][r]) / mm.u0[ri, 1])^(-value(M[:BETA][r]))]
+    return [value(M[:WINT][r, k]) * wage_deflator(mm, r)^value(M[:SIGMA][r, k]) *
+            (value(M[:URS][r, k]) / mm.u0[ri, ki])^(-value(M[:BETA][r, k]))
+            for (ki, k) in enumerate(mm.d.skills)]
+end
+uf_wage(mm, r) = mm.opts.labour_slack == :by_skill ?
+    [value(mm.m[:PLS][r, k]) for k in mm.d.skills] : [value(mm.m[:PL][r])]
+uf_same(a, b) = all(isequal(a[k], b[k]) for k in (:agg, :regional, :sectoral, :skill, :status))
+
+@testset "ur_floor: a NaN floor is no floor, bit for bit" begin
+    for (name, o) in (("small_one_region", (;)), ("example_small", UF_SKILL))
+        d = load_data(datadir(name))
+        R, K = length(d.regions), length(d.skills)
+        ra = run_dynamics(build(d, ModelOptions(; o...)), uf_boom())
+        for f in (NaN, fill(NaN, K), fill(NaN, R, K))
+            mb = build(d, ModelOptions(; o..., ur_floor = f))
+            @test all(v -> uf_lb(v) === UR_FLOOR, uf_vars(mb))
+            @test uf_same(ra, run_dynamics(mb, uf_boom()))
+            @test isempty(ur_floor_binds(mb, ra))
+        end
+        F = fill(NaN, R, K)
+        @test _same_opts(ModelOptions(ur_floor = F), ModelOptions(ur_floor = copy(F)))
+    end
+end
+
+@testset "ur_floor: the benchmark replicates, and a boom runs UR down to its floor" begin
+    d = load_data(datadir("small_one_region"))
+    r = only(d.regions)
+    r0 = run_dynamics(build(d, ModelOptions()), uf_boom())
+    @test minimum(r0.regional.unemployment) < 0.045
+    mm = build(d, ModelOptions(ur_floor = 0.045))
+    @test uf_lb(mm.m[:UR][r]) == 0.045
+    res = run_dynamics(mm, uf_boom())
+    u = res.regional.unemployment
+    @test isapprox(u[1], mm.u0[1, 1]; atol = 1e-8)
+    @test all(isapprox.(res.sectoral.output[res.sectoral.period .== 1], 1.0; atol = 1e-6))
+    @test u[2:3] == [0.045, 0.045]
+    @test only(uf_wage(mm, r)) > only(uf_curve(mm, r)) + 1e-4
+    b = ur_floor_binds(mm, res)
+    @test b.binds == [false, true, true] && all(b.floor .== 0.045)
+    ds = load_data(datadir("example_small"))
+    ms = build(ds, ModelOptions(; UF_SKILL..., ur_floor = 0.045))
+    rs = run_dynamics(ms, uf_boom())
+    @test all(isapprox.(rs.skill.unemployment[rs.skill.period .== 1], 0.05; atol = 1e-8))
+    bs = ur_floor_binds(ms, rs)
+    fin = bs[(bs.period .== 3) .& (bs.region .== "RegionA"), :]
+    @test any(fin.binds) && !all(fin.binds) && all(bs.unemployment .>= 0.045)
+    gap = uf_wage(ms, "RegionA") .- uf_curve(ms, "RegionA")
+    @test all(gap[fin.binds] .> 1e-4) && all(abs.(gap[.!fin.binds]) .< 1e-9)
+end
+
+@testset "ur_floor refuses what it cannot bound" begin
+    d = load_data(datadir("small_one_region"))
+    bd(; kw...) = build(d, ModelOptions(; kw...))
+    @test_throws r"unknown ur_floor frictional" bd(ur_floor = :frictional)
+    @test_throws r"ur_floor must lie in \[0, 1\)" bd(ur_floor = 1.0)
+    @test_throws r"ur_floor must lie in \[0, 1\)" bd(ur_floor = [-0.01, 0.0, 0.0])
+    @test_throws r"needs length 3, got 2" bd(ur_floor = [0.01, 0.02])
+    @test_throws r"needs size \(1, 3\), got \(2, 3\)" bd(ur_floor = fill(0.01, 2, 3))
+    @test_throws r"ur_floor = :data needs tier floors" bd(ur_floor = :data)
+    @test_throws r"ur_floor lies on or above ur0 in RegionA;" bd(ur_floor = UR0_DEFAULT)
+    ds = load_data(datadir("example_small"))
+    F = fill(NaN, length(ds.regions), 3); F[2, 2] = 0.06
+    @test_throws r"ur_floor lies on or above ur0 in RegionB med;" build(ds,
+        ModelOptions(; UF_SKILL..., ur_floor = F))
+    t = fixture_with("example_big", md -> foreach(((k, f),) -> md["unemployment_floor_$k"] =
+        repr(f), zip(SKILLS, (0.04, 0.02, 0.01))))
+    dk = ModelOptions(; UF_SKILL..., labour = LabourClosure(ur0 = :data_skill),
+                      ur_floor = :data)
+    @test_throws r"ur_floor lies on or above ur0 in RegionA low;" build(load_data(t), dk)
+    th = fixture_with("example_big", md -> md["unemployment_floor_high"] = "0.01")
+    mh = test_warns(() -> build(load_data(th), dk), r"^ur_floor = :data: no floor for low, med;",
+                    r"^ur0 = :data_skill: no tier rate for ",
+                    r"^ur0 = :data_skill: no observed rate for RoW low, RoW med, RoW high;";
+                    allow = LOAD_NOTES)
+    @test all(uf_lb(mh.m[:URS][r, "high"]) == 0.01 for r in mh.d.regions)
+    @test all(uf_lb(mh.m[:URS][r, "low"]) === UR_FLOOR for r in mh.d.regions)
+end
+
+@testset "ur_floor weighs a group's floors on labour forces, a region's at their highest" begin
+    floors!(md) = foreach(((k, f),) -> md["unemployment_floor_$k"] = repr(f),
+                          zip(SKILLS, (0.04, 0.02, 0.01)))
+    t = fixture_with("example_big", floors!)
+    d3 = load_data(t)
+    R = length(d3.regions)
+    @test d3.ur_floor_rk == repeat([0.04 0.02 0.01], R, 1)
+    grp = ["low" => ["low"], "high" => ["med", "high"]]
+    h(d, r, k) = sum(d.emp0_skill[sectors_in(d, r), k])
+    dg = load_data(t; skill_groups = grp)
+    @test dg.ur_floor_k == [0.04, 0.01]
+    @test dg.ur_floor_rk[:, 1] == fill(0.04, R)
+    @test all(dg.ur_floor_rk[r, 2] ≈ (0.02h(d3, r, 2) + 0.01h(d3, r, 3)) /
+              (h(d3, r, 2) + h(d3, r, 3)) for r in 1:R)
+    a = findfirst(==("RegionA"), d3.regions)
+    tu = fixture_with("example_big", md -> (floors!(md); md["unemployment_rate_med_RegionA"] =
+        "0.08"; md["unemployment_rate_high_RegionA"] = "0.02"))
+    du = load_data(tu; skill_groups = grp)
+    lf = [h(d3, a, 2) / 0.92, h(d3, a, 3) / 0.98]
+    @test du.ur_floor_rk[a, 2] ≈ (0.02lf[1] + 0.01lf[2]) / sum(lf)
+    @test du.ur_rate_rk[a, 2] ≈ (0.08lf[1] + 0.02lf[2]) / sum(lf)
+    tm = fixture_with("example_big", md -> md["unemployment_floor_high"] = "0.01")
+    dm = load_data(tm; skill_groups = grp)
+    @test all(isnan, dm.ur_floor_rk) && isnan(dm.ur_floor_k[2])
+    t1 = fixture_with("small_one_region", floors!)
+    d1, g1 = load_data(t1), load_data(t1; skill_groups = grp)
+    b = [sum(d1.l0_skill[:, k]) for k in 1:3]
+    @test g1.ur_floor_rk[1, 2] ≈ (0.02b[2] + 0.01b[3]) / (b[2] + b[3])
+    m1 = build(d1, ModelOptions(ur_floor = [0.01, NaN, 0.04]))
+    @test uf_lb(m1.m[:UR]["RegionA"]) == 0.04
+    de = load_data(datadir("example_small"))
+    F = fill(NaN, length(de.regions), 3); F[1, :] = [0.04, 0.02, 0.01]
+    me = build(de, ModelOptions(trade = :mrio, ur_floor = F))
+    @test uf_lb(me.m[:UR]["RegionA"]) == 0.04
+    @test all(uf_lb(me.m[:UR][r]) === UR_FLOOR for r in de.regions[2:end])
+end
+
+@testset "ur_floor leaves passive regions alone" begin
+    d = load_data(datadir("example_small"))
+    R, K = length(d.regions), length(d.skills)
+    o = (; UF_SKILL..., behavioural_regions = [d.regions[1]])
+    F = fill(NaN, R, K); F[2:end, :] .= 0.2                     # floors on the passive regions only
+    m0, m1 = build(d, ModelOptions(; o...)), build(d, ModelOptions(; o..., ur_floor = F))
+    @test m1.u0 == m0.u0 && benefit_ur0(m1.d, m1.opts) == benefit_ur0(m0.d, m0.opts)
+    @test fiscal_transfer0(d, m1.opts) == fiscal_transfer0(d, m0.opts)
+    @test all(v -> uf_lb(v) === UR_FLOOR, uf_vars(m1))
+    r0, r1 = run_dynamics(m0, uf_boom()), run_dynamics(m1, uf_boom())
+    @test uf_same(r0, r1) && isempty(ur_floor_binds(m1, r1))
+    F[1, :] .= 0.045
+    m2 = build(d, ModelOptions(; o..., ur_floor = F))
+    @test all(uf_lb(v) == 0.045 for v in uf_vars(m2))
+end
+
+@testset "ur_floor refuses a Monte Carlo ur0 draw at or below the floor, draw by draw" begin
+    d = load_data(datadir("small_one_region"))
+    sc(lab) = MCScenario(name = "u", opts = ModelOptions(ur_floor = 0.045),
+        dyn = dynoff(n_periods = 1), ndraws = 4, spec = MCSpec(labour = lab))
+    uni(lo, w) = rng -> LabourClosure(ur0 = lo + w * rand(rng))
+    @test_throws r"every draw of scenario u is refused.*ur_floor lies on or above"s run_scenarios(
+        d, [sc(uni(0.03, 0.01))])
+    # draws below the midpoint of the draws' first uniforms fall under the floor, the rest above
+    us = [rand(MersenneTwister(hash((0, i)))) for i in 1:4]
+    c = (minimum(us) + maximum(us)) / 2
+    half = rng -> LabourClosure(ur0 = rand(rng) < c ? 0.04 : 0.06)
+    res = @test_logs (:warn, Regex("^$(count(<(c), us)) of 4 draws of scenario u are refused, \
+        draw $(findfirst(<(c), us)) with: .*ur_floor lies on or above", "s")) run_scenarios(d,
+        [sc(half)])
+    @test 0 < res["u"].n_ok < 4
+    @test res["u"].n_ok == count(>=(c), us)
+    @test run_scenarios(d, [sc(uni(0.05, 0.02))])["u"].n_ok == 4
+end
+
+@testset "floor_lag = :lifted lags the wage the period clears at with its floors lifted" begin
+    d = load_data(datadir("small_one_region"))
+    r = only(d.regions)
+    lift(lc) = (l = deepcopy(lc); l.floor_lag = :lifted; l)
+    boom(T; kw...) = dynoff(; n_periods = T, epsilon = (r, t) -> 2 <= t <= 3 ? -0.3 : 0.0, kw...)
+    go(o; T = 4, kw...) = run_dynamics(build(d, ModelOptions(; o...)), boom(T; kw...))
+    function wint3(o; kw...)
+        mm = build(d, ModelOptions(; o...))
+        run_dynamics(mm, boom(3; kw...))
+        return value(mm.m[:WINT][r])
+    end
+    for lc in (phillips_nominal(), phillips_real())
+        un = go((; labour = lc)).regional.unemployment
+        re = go((; labour = lc, ur_floor = 0.045)).regional.unemployment
+        li = go((; labour = lift(lc), ur_floor = 0.045)).regional.unemployment
+        @test re[1:3] == li[1:3] && li[2:3] == [0.045, 0.045]
+        # the realised lag carries the floor's wage into period 4; the lifted lag does not
+        @test re[4] > un[4] + 2e-3
+        @test abs(li[4] - un[4]) < 0.1 * (re[4] - un[4])
+        @test isapprox(wint3((; labour = lift(lc), ur_floor = 0.045)), wint3((; labour = lc));
+                       rtol = 1e-9)
+        @test !isapprox(wint3((; labour = lc, ur_floor = 0.045)), wint3((; labour = lc));
+                        rtol = 1e-3)
+    end
+    function endstate(o; kw...)
+        mm = build(d, ModelOptions(; o..., ur_floor = 0.045))
+        res = run_dynamics(mm, boom(2; kw...))
+        xs = all_variables(jump_model(mm.m))
+        (; res, x = value.(xs), s = start_value.(xs), f = [is_fixed(v) ? fix_value(v) : NaN for v in xs])
+    end
+    same_end(a, b) = a.x == b.x && a.s == b.s && isequal(a.f, b.f) &&
+        all(isequal(a.res[k], b.res[k]) for k in (:agg, :regional, :sectoral, :skill))
+    # after one binding period the model is where :realised leaves it, at two or more extra solves
+    ends = map(lc -> endstate((; labour = lc)), (phillips_nominal(), lift(phillips_nominal())))
+    @test same_end(ends...)
+    @test ends[2].res.status.solves[1] == ends[1].res.status.solves[1]
+    @test ends[2].res.status.solves[2] >= ends[1].res.status.solves[2] + 2
+    # likewise where current-price budgets set the income-tax wedge after the period's last solve
+    wedged(lc) = (l = deepcopy(lc); l.wedge = :income_tax; l)
+    fisc = (; household = :rule, income_tax = 0.2, fiscal = :balanced, fiscal_instrument = :income_tax)
+    ends = map(lc -> endstate((; fisc..., labour = wedged(lc)); indexation = :current),
+               (phillips_nominal(), lift(phillips_nominal())))
+    @test same_end(ends...)
+    @test nrow(go((; fisc..., labour = wedged(lift(phillips_nominal())), ur_floor = 0.045);
+                  indexation = :current).regional) == 4
+    # the lifted lag is the unfloored one with capital accumulated and investment by returns
+    ro = (; public_agents = :regional, capital_market = :sectoral)
+    rd = (; capital_accum = true, investment_allocation = :returns)
+    @test isapprox(wint3((; ro..., labour = lift(phillips_nominal()), ur_floor = 0.045); rd...),
+                   wint3((; ro..., labour = phillips_nominal()); rd...); rtol = 1e-9)
+    # a :replacement run with partial investment adjustment completes
+    ro = (; return_investment = :replacement, public_agents = :regional, capital_market = :cet)
+    @test nrow(go((; ro..., labour = lift(phillips_nominal()), ur_floor = 0.045);
+                  investment_adj_speed = 0.5).regional) == 4
+    # inert under alpha = 0 and where the floor never binds
+    for (lc, f) in ((real_wage_curve(), 0.045), (phillips_nominal(), 0.01))
+        @test uf_same(go((; labour = lc, ur_floor = f)), go((; labour = lift(lc), ur_floor = f)))
+    end
+    # by tier, every behavioural intercept after the binding period is the unfloored one
+    ds = load_data(datadir("example_small"))
+    m0 = build(ds, ModelOptions(; UF_SKILL..., labour = phillips_nominal()))
+    run_dynamics(m0, uf_boom())
+    m1 = build(ds, ModelOptions(; UF_SKILL..., labour = lift(phillips_nominal()), ur_floor = 0.045))
+    b = ur_floor_binds(m1, run_dynamics(m1, uf_boom()))
+    @test any(b.binds[b.period .== 2])
+    @test all(isapprox(value(m1.m[:WINT][r, k]), value(m0.m[:WINT][r, k]); rtol = 1e-9)
+              for r in ds.regions for k in ds.skills)
+    # set_labour! switches it, reset_model! restores it, a drawn closure inherits it
+    mm = build(d, ModelOptions(labour = phillips_nominal(), ur_floor = 0.045))
+    set_labour!(mm, lift(phillips_nominal()))
+    @test mm.opts.labour.floor_lag === :lifted
+    reset_model!(mm)
+    @test mm.opts.labour.floor_lag === :realised
+    lo = ModelOptions(labour = lift(phillips_nominal()), ur_floor = 0.045)
+    mc = run_montecarlo(d, lo, boom(4), MCSpec(labour = rng -> phillips_nominal()), 1; seed = 1)
+    @test isapprox(vec(mc.draws[:gdp]), go((; labour = lo.labour, ur_floor = 0.045)).agg.gdp;
+                   rtol = 1e-8)
+    # refused where no behavioural cell carries a floor above the solver guard
+    nofloor = r"floor_lag = :lifted re-solves .* no behavioural region here carries a floor above"
+    @test_throws nofloor build(d, ModelOptions(labour = lift(phillips_real())))
+    @test_throws nofloor set_labour!(build(d, ModelOptions(labour = phillips_real())),
+                                     lift(phillips_real()))
+    F = fill(NaN, length(ds.regions), length(ds.skills)); F[2:end, :] .= 0.02
+    @test_throws nofloor build(ds, ModelOptions(; UF_SKILL..., behavioural_regions = [ds.regions[1]],
+                                                ur_floor = F, labour = lift(phillips_real())))
+    @test_throws nofloor build(d, ModelOptions(labour = lift(phillips_real()), ur_floor = 0.0))
+    @test_throws r"unknown labour_floor_lag curve" build(d, ModelOptions(
+        labour = LabourClosure(floor_lag = :curve), ur_floor = 0.045))
+end
+
+@testset "aggregate unemployment weights" begin
+    d = load_data(datadir("example_big"))
+    u = [0.10, 0.06, 0.03]
+    o(; kw...) = ModelOptions(; trade = :mrio, skills = true, labour_slack = :by_skill,
+                              labour = LabourClosure(ur0 = u), kw...)
+    R = length(d.regions)
+    wb = benefit_ur0(d, o())
+    @test wb == [(J = sectors_in(d, r); w = [sum(d.l0_skill[J, k]) for k in 1:3];
+                  sum(w .* u) / max(sum(w), 1e-9)) for r in 1:R]
+    @test ur_weights(d, o(), ur0_matrix(d, o())) ==
+          [sum(d.l0_skill[sectors_in(d, r), k]) for r in 1:R, k in 1:3]
+    dh = _with(d; emp0_skill = repeat((1 .- u)', length(d.sectors)))
+    @test benefit_ur0(dh, o(ur_aggregate = :heads)) ≈ fill(sum(u) / 3, R) rtol = 1e-14
+    @test benefit_ur0(dh, o()) == wb
+    hb = benefit_ur0(d, o(ur_aggregate = :heads))
+    @test hb[1] ≈ 0.047461012641597307 rtol = 1e-12
+    @test hb[1] - wb[1] ≈ 0.000705746 rtol = 1e-5
+    @test fiscal_transfer0(d, o(ur_aggregate = :heads, benefit_share = 0.3,
+                                benefit_rule = :replacement))[1] -
+          fiscal_transfer0(d, o(benefit_share = 0.3, benefit_rule = :replacement))[1] ≈
+          -0.3 * sum(d.l0[sectors_in(d, 1)]) * (hb[1] / (1 - hb[1]) - wb[1] / (1 - wb[1]))
+    d0 = _with(d; emp0_skill = zeros(size(d.emp0_skill)))
+    z = @test_logs (:warn, r"no heads for RegionB, RegionA, RegionC, RoW") benefit_ur0(d0,
+        o(ur_aggregate = :heads))
+    @test z == wb
+    e = copy(d.emp0_skill); e[sectors_in(d, 3), :] .= 0
+    p = @test_logs (:warn, r"no heads for RegionC;") benefit_ur0(_with(d; emp0_skill = e),
+        o(ur_aggregate = :heads))
+    @test p[3] == wb[3] && p[[1, 2, 4]] == hb[[1, 2, 4]]
+    lf = labour_force0(d, ur0_matrix(d, o()))
+    e1 = copy(d.emp0_skill); e1[sectors_in(d, 3), 1] .= 0
+    q = @test_logs (:warn, r"RegionC low carries a wage bill but no heads") benefit_ur0(
+        _with(d; emp0_skill = e1), o(ur_aggregate = :heads))
+    @test q[3] ≈ sum(lf[3, 2:3] .* u[2:3]) / sum(lf[3, 2:3]) rtol = 1e-14
+    @test q[[1, 2, 4]] == hb[[1, 2, 4]]
+    @test_throws "unknown ur_aggregate nope" build(d, o(ur_aggregate = :nope))
+    msg = r"labour_slack = :by_skill, and :regional has one rate per region; drop it"
+    @test_throws msg build(d, ModelOptions(trade = :mrio, ur_aggregate = :heads))
+    for (agg, bagg) in ((:wage_bill, :auto), (:heads, :auto), (:heads, :wage_bill),
+                        (:wage_bill, :heads))
+        oo = o(ur_aggregate = agg, benefit_aggregate = bagg, income_tax = 0.2,
+               benefit_share = 0.3, benefit_rule = :replacement, benefit_timing = :current)
+        bf = _benefit_field(oo)
+        mm = build(d, oo)
+        run_dynamics(mm, dynoff(n_periods = 1))
+        @test [unemployment_rate(mm, r) for r in d.regions] ≈ aggregate_ur0(d, oo) rtol = 1e-8
+        @test [unemployment_rate(mm, r; field = bf) for r in d.regions] ≈ benefit_ur0(d, oo) rtol = 1e-8
+        @test value(mm.m[:FTX]["RegionB"]) ≈ fiscal_transfer0(d, oo)[1] rtol = 1e-8
+        reset_model!(mm)
+        run_dynamics(mm, dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0))
+        ur = unemployment_rate(mm, "RegionB"; field = bf)
+        @test abs(ur - benefit_ur0(d, oo)[1]) > 1e-6
+        @test value(mm.hh.ben[1]) ≈ 0.3 * ur / (1 - ur) * _wage_emp(mm, "RegionB")[2] rtol = 1e-8
+        reset_model!(mm)
+        rf = run_dynamics(mm, dynoff(n_periods = 2, migration = :flow,
+                                     mig_signal = :harris_todaro, mig_wage_elast = 0.5))
+        emp(t) = rf.regional[rf.regional.period .== t, :employment]
+        @test emp(2) ≈ emp(1) rtol = 1e-7
+    end
+    tr = fixture_with("example_big", md -> for r in ("RegionB", "RegionA", "RegionC", "RoW"),
+                                              (t, x) in zip(SKILLS, u)
+                                              md["unemployment_rate_$(t)_$r"] = repr(x) end)
+    grp = ["low" => ["low"], "upper" => ["med", "high"]]
+    ok = (; trade = :mrio, skills = true, labour_slack = :by_skill,
+          labour = LabourClosure(ur0 = :data_skill), ur_aggregate = :heads)
+    full, sub, og = load_data(tr), load_data(tr; skill_groups = grp), ModelOptions(; ok...)
+    @test benefit_ur0(sub, og) ≈ benefit_ur0(full, og) rtol = 1e-12
+end
+
+@testset "benefit_aggregate weights the benefit apart from the reported rate" begin
+    d = load_data(datadir("example_big"))
+    u = [0.10, 0.06, 0.03]
+    o(; kw...) = ModelOptions(; trade = :mrio, skills = true, labour_slack = :by_skill,
+                              labour = LabourClosure(ur0 = u), income_tax = 0.2,
+                              benefit_share = 0.3, benefit_rule = :replacement, kw...)
+    wb, hb = benefit_ur0(d, o()), benefit_ur0(d, o(ur_aggregate = :heads))
+    @test wb != hb
+    for agg in (:wage_bill, :heads)
+        @test benefit_ur0(d, o(ur_aggregate = agg)) == aggregate_ur0(d, o(ur_aggregate = agg))
+        @test benefit_ur0(d, o(ur_aggregate = agg, benefit_aggregate = :wage_bill)) == wb
+        @test benefit_ur0(d, o(ur_aggregate = agg, benefit_aggregate = :heads)) == hb
+        @test aggregate_ur0(d, o(ur_aggregate = agg, benefit_aggregate = :wage_bill)) ==
+              aggregate_ur0(d, o(ur_aggregate = agg))
+    end
+    @test fiscal_transfer0(d, o(ur_aggregate = :heads, benefit_aggregate = :wage_bill)) ==
+          fiscal_transfer0(d, o())
+    # under :auto the benefit's weights are the reported ones
+    for oa in (o(), o(ur_aggregate = :heads))
+        m = ur0_matrix(d, oa)
+        @test ur_weights(d, oa, m; field = :benefit_aggregate) == ur_weights(d, oa, m)
+        @test ur_weights(d, oa, m, 1; field = :benefit_aggregate) == ur_weights(d, oa, m, 1)
+    end
+    # the lagged outlay reads its rate on the benefit's weights, the report on its own
+    ol = o(ur_aggregate = :heads, benefit_aggregate = :wage_bill)
+    dc = _start_run(build(d, ol), dynoff(n_periods = 2, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0))
+    @test [dc.ur_prev[r] for r in d.regions] == wb
+    foreach(t -> _period!(dc, t), 1:2)
+    ub = unemployment_rate(dc.mm, "RegionB"; field = _benefit_field(ol))
+    @test dc.ur_prev["RegionB"] == ub && abs(ub - unemployment_rate(dc.mm, "RegionB")) > 1e-6
+    @test_throws "unknown benefit_aggregate nope" build(d, o(benefit_aggregate = :nope))
+    msg = r"benefit_aggregate weights the tier rates.*pays no such outlay; drop it"s
+    @test_throws msg build(d, o(benefit_aggregate = :heads, benefit_rule = :wage_bill,
+                                benefit_share = :auto))
+    @test_throws msg build(d, ModelOptions(trade = :mrio, income_tax = 0.2, benefit_share = 0.3,
+                                           benefit_rule = :replacement,
+                                           benefit_aggregate = :wage_bill))
+end
+
+@testset "a behavioural region with no wage bill is refused" begin
+    # RegionB's compensation booked as capital income, its heads kept or dropped
+    nobill(heads) = load_data(fixture_with("example_small", md -> nothing; frame! = df -> begin
+        m = df.region .== "RegionB"
+        df.cap0[m] .+= df.l0[m]
+        df.l0[m] .= 0.0
+        foreach(t -> df[m, "l0_$t"] .= 0.0, SKILLS)
+        heads || foreach(t -> df[m, "emp_$t"] .= 0.0, SKILLS)
+    end))
+    dh, d0 = nobill(true), nobill(false)
+    b = findfirst(==("RegionB"), dh.regions)
+    sk = (; trade = :mrio, skills = true)
+    msg = r"no wage bill in RegionB, so no wage curve there clears a labour market"
+    for (d, o) in ((d0, ModelOptions(trade = :mrio)), (d0, ruleopts(trade = :mrio)),
+                   (d0, ruleopts(; sk...)), (d0, ruleopts(; sk..., labour_slack = :by_skill)),
+                   (dh, ruleopts(; sk..., labour_slack = :by_skill, ur_aggregate = :heads)))
+        @test_throws msg build(d, o)
+    end
+    # the head-count weights of the refused region are positive
+    oh = ruleopts(; sk..., labour_slack = :by_skill, ur_aggregate = :heads)
+    @test sum(ur_weights(dh, oh, ur0_matrix(dh, oh), b)) > 0
+    # left passive, its benchmark rate is the plain tier mean in the benefit and the report
+    for (d, agg) in ((d0, :wage_bill), (d0, :heads), (dh, :heads))
+        o = ruleopts(; sk..., labour_slack = :by_skill, ur_aggregate = agg,
+                     behavioural_regions = ["RegionA", "RoW"])
+        mm = build(d, o)
+        @test benefit_ur0(d, o)[b] ≈ 0.05 rtol = 1e-14
+        @test unemployment_rate(mm, "RegionB"; passive = :benchmark) == benefit_ur0(d, o)[b]
+    end
+end
+
+@testset "a behavioural tier with heads and no wage bill is refused under :by_skill" begin
+    # RegionB's low-tier compensation booked to the middle tier, its heads kept
+    d = load_data(fixture_with("example_small", md -> nothing; frame! = df -> begin
+        m = df.region .== "RegionB"
+        df.l0_med[m] .+= df.l0_low[m]
+        df.l0_low[m] .= 0.0
+    end))
+    sk = (; trade = :mrio, skills = true)
+    msg = r"no wage bill for the heads of RegionB low, so no wage curve there clears a labour market"
+    for agg in (:wage_bill, :heads)
+        @test_throws msg build(d, ruleopts(; sk..., labour_slack = :by_skill, ur_aggregate = agg))
+    end
+    # one regional curve prices the regional bill, and a passive region carries no curve
+    @test build(d, ruleopts(; sk...)) isa MacroModel
+    @test build(d, ruleopts(; sk..., labour_slack = :by_skill,
+                            behavioural_regions = ["RegionA", "RoW"])) isa MacroModel
 end

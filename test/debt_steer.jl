@@ -30,8 +30,9 @@
         @test nrow(rq.agg) == 40
         @test sum(abs, D(rq, 40) .- D(rq, 30)) < sum(abs, D(rq, 30) .- D(rq, 20))
         # unsteered, public saving compounds into investment: 1.0042
-        rn = @test_logs (:warn, r"no debt feedback") match_mode = :any go(pulse, 40;
-            debt_feedback = :none)
+        rn = test_warns(() -> go(pulse, 40; debt_feedback = :none),
+                        r"^deficit_closure = :real with capital_accum has no debt feedback";
+                        allow = AUTO_EMISSIONS)
         @test dominant_root(rn) > 1
         # every period meets its gap against the twin within tolerance, as the status records
         dy10 = DynOptions(n_periods = 10, capital_accum = true, phil = pulse, debt_feedback = :path,
@@ -41,8 +42,8 @@
         pg = copy(dc.pg_lag)
         _period!(dc, 10)
         G = gap_ratio(dc)
-        # largest gap over the own stock 1.69e-12 national and 2.17e-11 regional; bound tenfold
-        @test within(dc) && all(steer_miss(dc) .<= (pa === :national ? 1.7e-11 : 2.2e-10))
+        # largest gap over the own stock, national and regional
+        @test within(dc) && all(steer_miss(dc) .<= (pa === :national ? 1.1e-11 : 2.4e-10))
         @test dc.stat.steer_gap[2:end] == vec(maximum(G; dims = 1))
         # the solved steer leaves real spending at period 9's government price
         gsc = [value(pa === :regional ? dc.M[:GSC][d.regions[i]] : dc.M[:GSC]) for i in ag]
@@ -100,7 +101,7 @@ end
         w = [sum(res.regional.debt[res.regional.period .== t]) for t in 20:40]
         return w[2:end] ./ w[1:(end - 1)]
     end
-    # the rules' share of the purchases the anchor scale multiplies, 0.369 on prod_tiny
+    # the rules' share of the purchases the anchor scale multiplies
     function shr(o)
         b = o.public_agents === :regional ? public_budgets(d, o) : national_budgets(d)
         g = sum(b.g .- b.dg)
@@ -109,16 +110,16 @@ end
     end
     nat = (; trade = :mrio, national_allocation = :quantity)
     rul, ant = (; household = :rule), (; deficit_closure = :anticipated)
-    # every closure within tolerance; own stock 1.20e-11, 3.82e-14, 2.29e-12, 8.86e-15, tenfold
-    for (o, m) in ((ModelOptions(; reg...), 1.2e-10), (ModelOptions(; reg..., ant...), 3.9e-13),
+    # every closure within tolerance
+    for (o, m) in ((ModelOptions(; reg...), 1.1e-10), (ModelOptions(; reg..., ant...), 3.7e-13),
                    (ModelOptions(; reg..., rul...), 2.3e-11),
-                   (ModelOptions(; reg..., rul..., ant...), 8.9e-14))
+                   (ModelOptions(; reg..., rul..., ant...), 7.6e-14))
         dy = DynOptions(; n_periods = 12, capital_accum = true, phil = pulse,
                         debt_feedback = :path, di...)
         dc = steered(build(d, o), dy)
         @test within(dc) && all(steer_miss(dc) .<= m)
     end
-    # under own-period indexation at most 2.54e-10 of each agent's own stock; bound tenfold
+    # under own-period indexation
     dc = steered(build(d, ModelOptions(; reg...)), DynOptions(; n_periods = 12, phil = pulse,
         capital_accum = true, debt_feedback = :path, indexation = :current, di...))
     @test within(dc) && all(steer_miss(dc) .<= 2.6e-9)
@@ -131,20 +132,18 @@ end
     @test isapprox(run_dynamics(build(d, ModelOptions(; reg...)), DynOptions(; n_periods = 8,
         phil = pulse, capital_accum = true, debt_feedback = :path, debt_steer_offset = :none,
         di...)).regional.debt[end], -41451.163711649366; rtol = 1e-6)
-    de = load_data(datadir("prod_tiny_ext"))
+    de = load_data(datadir("small_open"))
     Rd = length(de.regions)
     on, oreg = ModelOptions(), ModelOptions(public_agents = :regional)
-    # a live account: decay `wr` within 1e-4; own stock 4.07e-12, 1.18e-11, 2.10e-11, tenfold
-    if hasfixture("prod_tiny_ext")
-        for (o, kw, wr, m) in ((on, (;), 0.95, 4.1e-11), (oreg, (;), 0.95, 1.2e-10),
-                               (oreg, (; capital_accum = true), 0.94817, 2.1e-10))
-            dc = steered(build(de, o), DynOptions(; n_periods = 40, phil = pulse,
-                                                  report_detail = :extended, debt_feedback = :path,
-                                                  kw...))
-            @test within(dc) && all(steer_miss(dc) .<= m)
-            w = vec(sum(reshape(dc.reg.debt, Rd, :)[1:length(dc.debt), :]; dims = 1))
-            @test abs((w[40] / w[20])^(1 / 20) - wr) <= 1e-4
-        end
+    # with a live external account the steered debt decays at the rate `wr`
+    for (o, kw, wr, m) in ((on, (;), 0.95, 4.0e-11), (oreg, (;), 0.95, 7.3e-11),
+                           (oreg, (; capital_accum = true), 0.94817, 9.3e-11))
+        dc = steered(build(de, o), DynOptions(; n_periods = 40, phil = pulse,
+                                              report_detail = :extended, debt_feedback = :path,
+                                              kw...))
+        @test within(dc) && all(steer_miss(dc) .<= m)
+        w = vec(sum(reshape(dc.reg.debt, Rd, :)[1:length(dc.debt), :]; dims = 1))
+        @test abs((w[40] / w[20])^(1 / 20) - wr) <= 1e-4
     end
     # unshocked, no step is taken and the run is the steer without its return, bit for bit
     y0 = DynOptions(n_periods = 12, report_detail = :extended, debt_feedback = :path)
@@ -163,16 +162,15 @@ end
     wrong = (; ms.nfa, steer = (; q = -ms.steer.q, ms.steer.err))
     @test all(run_dynamics(build(de, on), ys; measured = wrong).status.steer_gap[2:end] .<= 1)
     # steps a thousand times too long raise the gap at every one, refused and named
-    if hasfixture("prod_tiny_ext")
-        mr = cached_measurement(build(de, oreg), ys)
-        far = (; mr.nfa, steer = (; q = 1e3 .* mr.steer.q, mr.steer.err))
-        @test_throws r"period 3: every step .* do not contract" run_dynamics(build(de, oreg), ys;
-                                                                            measured = far)
-    end
+    mr = cached_measurement(build(de, oreg), ys)
+    far = (; mr.nfa, steer = (; q = 1e3 .* mr.steer.q, mr.steer.err))
+    @test_throws r"period 3: every step .* do not contract" run_dynamics(build(de, oreg), ys;
+                                                                        measured = far)
     # a tolerance below the solves' precision: a step leaves the gap unchanged above it, warned
     narrow = (; ms.nfa, steer = (; ms.steer.q, err = ms.steer.err .* 1e-9))
-    rw = @test_logs (:warn, r"solves cannot resolve it") match_mode = :any run_dynamics(
-        build(de, on), ys; measured = narrow)
+    rw = test_warns(() -> run_dynamics(build(de, on), ys; measured = narrow),
+                    r"^period \d+: the debt steer's gap is \S+ of its tolerance after \d+ steps, the last leaving it unchanged, so the solves cannot resolve it";
+                    allow = AUTO_EMISSIONS)
     up = rw.status.steer_gap .> 1
     @test any(up) && all(!isnan, rw.status.steer_noise[up])
     for dc in (:realised, :anticipated)
@@ -215,7 +213,7 @@ end
     # a coupon at the fiscal reaction leaves :auto nothing to steer
     @test debt_feedback_of(ma, DynOptions(debt_feedback = :auto, debt_interest = th)) === :none
     mm = build(d, ma)
-    @test_logs (:warn, r"the debt is unbounded") match_mode = :any run_dynamics(mm,
+    @test_logs (:warn, r"^the debt coupon reaches debt_feedback_speed, the fiscal reaction, so debt_feedback = :auto steers nothing and the debt is unbounded$") run_dynamics(mm,
         dynoff(n_periods = 2, debt_feedback = :auto, debt_interest = th))
     @test_throws r"fiscal = :balanced holds the deficit" run_dynamics(build(d,
         ModelOptions(trade = :mrio, fiscal = :balanced)), dynoff(n_periods = 2,

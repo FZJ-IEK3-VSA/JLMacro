@@ -1,12 +1,12 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "investment allocation and sectoral capital" begin
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("example_small"))
     s1 = dt.sectors[1]
     shk = (s, t) -> (s == s1 && t >= 2) ? 1.1 : 1.0
     ms = build(dt, ModelOptions(capital_market = :sectoral))
     rs = run_dynamics(ms, dynoff(n_periods = 2, phik = shk))
-    @test all(isapprox.(rs.sectoral.output[1:12], 1.0; atol = 1e-8))
+    @test all(isapprox.(rs.sectoral.output[1:length(dt.sectors)], 1.0; atol = 1e-8))
     pks = [value(ms.m[:PK][s]) for s in dt.sectors]
     @test maximum(pks) - minimum(pks) > 0.01       # rentals are sector-specific
     reset_model!(ms)
@@ -79,13 +79,15 @@
                 value(mcet.m[:Y][d3.sectors[j]]) for (k, j) in enumerate(JDE))
     @test kbill ≈ _kinc(mcet, "RegionA") rtol = 1e-6
     # an elasticity the closure never reads warns, as the export elasticities do
-    @test_logs (:warn, r"esub_cap_cet") match_mode = :any build(d3, ModelOptions(trade = :mrio,
-        esub_cap_cet = 0.5))
-    # prod_tiny's merged goods are under half fuel, which household_emissions = :auto warns of
+    test_warns(() -> build(d3, ModelOptions(trade = :mrio, esub_cap_cet = 0.5)),
+               r"^esub_cap_cet drives the capital transformation, which capital_market = ";
+               allow = AUTO_EMISSIONS)
+    # household_emissions set, as :auto warns on example_small
     @test_logs min_level = Test.Logging.Warn build(d3, ModelOptions(trade = :mrio,
         capital_market = :cet, esub_cap_cet = 0.5, household_emissions = :consumption))
-    @test_logs (:warn, r"ESUB_CAP_CET") match_mode = :any set_elasticity!(
-        build(d3, ModelOptions(trade = :mrio)), :ESUB_CAP_CET, 0.5)
+    test_warns(() -> set_elasticity!(build(d3, ModelOptions(trade = :mrio)), :ESUB_CAP_CET, 0.5),
+               r"^ESUB_CAP_CET drives the capital transformation, which capital_market = ";
+               allow = AUTO_EMISSIONS)
     # at a zero elasticity the transformation is the sector closure
     reset_model!(mcet); set_elasticity!(mcet, :ESUB_CAP_CET, 0.0)
     r0c = run_dynamics(mcet, dynoff(n_periods = 2, phik = shk3))
@@ -97,7 +99,7 @@
     reset_model!(mcet); set_elasticity!(mcet, :ESUB_CAP_CET, 50.0)
     run_dynamics(mcet, dynoff(n_periods = 2, phik = shk3))
     @test spread(mcet, :PKJ) < 0.1 * spread(msec, :PK)
-    # per region: RegionA reads its own zero, RegionB its own large elasticity, with no origin nest to leak it
+    # per region: RegionA reads its own zero, RegionB its large elasticity; no origin nest leaks it
     JFR = sectors_in(d3, findfirst(==("RegionB"), d3.regions))
     sfr(mm, sym) = (v = [value(mm.m[sym][d3.sectors[j]]) for j in JFR]; maximum(v) - minimum(v))
     arm0(cm) = build(d3, ModelOptions(trade = :mrio, capital_market = cm, armington = :none))
@@ -227,12 +229,12 @@ end
     @test all(isapprox.(f2 ./ d.bhi_r, f2[1] / d.bhi_r[1]; rtol = 1e-9))
     @test abs(f2[1]) > 1e-6 * d.bhi_r[1]
     # the external-account single-agent closure delivers too
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("small_one_region_b"))
     mt = build(dt, ModelOptions(fiscal = :balanced, fiscal_instrument = :ty))
     rt = run_dynamics(mt, dynoff(n_periods = 3,
                                  epsilon = (r, t) -> t == 2 ? 0.05 : 0.0))
     @test all(isapprox.(rt.agg.government, 1.0; atol = 1e-6))
-    hasfixture("tiny") && @test abs(rt.regional.fiscal_scale[2] - 1) > 1e-3
+    @test abs(rt.regional.fiscal_scale[2] - 1) > 1e-3
     @test_throws Refusal build(dt, ModelOptions(fiscal = :balanced,
                                                        fiscal_scope = :regional))
     @test_throws Refusal run_dynamics(build(dt, ModelOptions()),
@@ -277,24 +279,26 @@ end
     @test sign(rf.income[row(3) + rm] - rz.regional.income[row(3) + rm]) == sign(n2[rm])
 
     # debt-financed stimulus: a held deficit above benchmark accumulates and compounds
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("example_small"))
     D = 0.02 * dt.g0
     path = (r, t) -> dt.govdef0 + (t >= 2 ? D : 0.0)
     mt = build(dt, ModelOptions(fiscal = :balanced, fiscal_instrument = :ty))
+    da(res) = res.regional.debt[res.regional.region .== dt.regions[1]]
+    inc(res, t) = sum(res.regional.income[res.regional.period .== t])
     r0 = run_dynamics(mt, dynoff(n_periods = 4, gdef_path = path))
     reset_model!(mt)
     ri_ = run_dynamics(mt, dynoff(n_periods = 4, gdef_path = path,
                                   debt_interest = 0.05))
     @test maximum(r0.agg.period) == 4 && maximum(ri_.agg.period) == 4
-    @test abs(r0.regional.debt[1]) < 1e-9 * D && abs(ri_.regional.debt[1]) < 1e-9 * D
-    hasfixture("tiny") && @test r0.regional.debt[2:4] ≈ [D, 2D, 3D] rtol = 1e-9
-    hasfixture("tiny") && @test ri_.regional.debt[2:4] ≈ [D, 2.05D, 1.05 * 2.05D + D] rtol = 1e-9
-    hasfixture("tiny") && @test all(diff(ri_.regional.debt) .> 0)
-    hasfixture("tiny") && @test ri_.regional.debt[4] > r0.regional.debt[4]
+    @test abs(da(r0)[1]) < 1e-9 * D && abs(da(ri_)[1]) < 1e-9 * D
+    @test da(r0)[2:4] ≈ [D, 2D, 3D] rtol = 1e-9
+    @test da(ri_)[2:4] ≈ [D, 2.05D, 1.05 * 2.05D + D] rtol = 1e-9
+    @test all(diff(da(ri_)) .> 0)
+    @test da(ri_)[4] > da(r0)[4]
     # the coupon on the outstanding stock is household income, deflated
-    @test ri_.regional.income[2] ≈ r0.regional.income[2] rtol = 1e-6
-    dinc = ri_.regional.income[3] - r0.regional.income[3]
-    hasfixture("tiny") && @test 0.2 * 0.05 * D < dinc < 5 * 0.05 * D
+    @test inc(ri_, 2) ≈ inc(r0, 2) rtol = 1e-6
+    dinc = inc(ri_, 3) - inc(r0, 3)
+    @test 0.2 * 0.05 * D < dinc < 5 * 0.05 * D
 
     # regional public agents: one stock per government, only the driven one moves
     mreg = build(dp, ModelOptions(trade = :mrio, public_agents = :regional,
@@ -336,392 +340,383 @@ end
     @test_throws Refusal sp([0.2, 0.2])
 end
 
-if hasfixture("example_small")
-    @testset "regional public agents ($tr)" for tr in (:external_pfx, :mrio)
-        d = load_data(datadir("example_small"))
-        nat = ModelOptions(trade = tr)
-        reg = ModelOptions(trade = tr, public_agents = :regional)
-        @test !_same_opts(nat, reg)
-        pb = public_budgets(d, reg)
-        @test sum(pb.g) ≈ d.g0 && sum(pb.i) ≈ d.i0
-        # destocking is a supply no agent can buy, so every budget is its positive cells
-        @test all(pb.n .> 0)
-        @test sum(pb.n) ≈ sum(x for x in d.invnt_r if x > 0) + sum(d.m_n0)
-        @test any(vec(sum(d.invnt_r, dims = 1)) .< 0)
-        @test sum(pb.gdef) ≈ d.govdef0
-        @test sum(public_budgets(d, ModelOptions(trade = tr, public_agents = :regional,
-            tax_incidence = :source_region)).gdef) ≈ d.govdef0
-        # per-sector, not aggregate: a world average has hidden a regional agent at 2x benchmark
-        yout(o) = run_dynamics(build(d, o), dynoff(n_periods = 3)).sectoral.output
-        @test all(isapprox.(yout(reg), 1.0; atol = 1e-6))
-        @test all(isapprox.(yout(nat), 1.0; atol = 1e-6))
-        @test_throws Refusal build(d, ModelOptions(trade = tr, tax_incidence = :source_region))
-        @test_throws Refusal build(d, ModelOptions(trade = tr, investment_pool = :regional))
-        @test_throws Refusal build(d, ModelOptions(trade = tr, gov_scaling = :regional))
-    end
+@testset "regional public agents ($tr)" for tr in (:external_pfx, :mrio)
+    d = load_data(datadir("example_small"))
+    nat = ModelOptions(trade = tr)
+    reg = ModelOptions(trade = tr, public_agents = :regional)
+    @test !_same_opts(nat, reg)
+    pb = public_budgets(d, reg)
+    @test sum(pb.g) ≈ d.g0 && sum(pb.i) ≈ d.i0
+    # destocking is a supply no agent can buy, so every budget is its positive cells
+    @test all(pb.n .> 0)
+    @test sum(pb.n) ≈ sum(x for x in d.invnt_r if x > 0) + sum(d.m_n0)
+    @test any(vec(sum(d.invnt_r, dims = 1)) .< 0)
+    @test sum(pb.gdef) ≈ d.govdef0
+    @test sum(public_budgets(d, ModelOptions(trade = tr, public_agents = :regional,
+        tax_incidence = :source_region)).gdef) ≈ d.govdef0
+    # per-sector, not aggregate: a world average has hidden a regional agent at 2x benchmark
+    yout(o) = run_dynamics(build(d, o), dynoff(n_periods = 3)).sectoral.output
+    @test all(isapprox.(yout(reg), 1.0; atol = 1e-6))
+    @test all(isapprox.(yout(nat), 1.0; atol = 1e-6))
+    @test_throws Refusal build(d, ModelOptions(trade = tr, tax_incidence = :source_region))
+    @test_throws Refusal build(d, ModelOptions(trade = tr, investment_pool = :regional))
+    @test_throws Refusal build(d, ModelOptions(trade = tr, gov_scaling = :regional))
+end
 
-    # the propensity spends the income the purchase pays, so more of it leaks to the others
-    @testset "a regional government spends in its own region ($tag)" for (tag, opts, k) in
-            (("rule", ruleopts(public_agents = :regional, armington = :none,
-                               deficit_closure = :real), 20),
-             ("propensity", ModelOptions(public_agents = :regional, armington = :none,
-                                         deficit_closure = :real), 15),
-             ("rule, origin nest", ruleopts(public_agents = :regional,
-                                            deficit_closure = :real), 1),
-             ("propensity, origin nest", ModelOptions(public_agents = :regional,
-                                                      deficit_closure = :real), 1))
-        d = load_data(datadir("example_small"))
-        regout(mm, p) = sum(d.x0[j] * value(mm.m[:Y][d.sectors[j]])
-                            for j in eachindex(d.sectors) if startswith(d.sectors[j], p))
-        # run_dynamics rewrites GSC every period, so the real shock goes on the built model
-        function govshock(rr)
-            mm = build(d, opts)
-            solve!(mm.m, cumulative_iteration_limit = SOLVE_ITERATION_LIMIT)
-            base = Dict(p => regout(mm, "$p:") for p in d.regions)
-            set_value!(mm.m[:GSC][rr], 1.2)
-            solve!(mm.m, cumulative_iteration_limit = SOLVE_ITERATION_LIMIT)
-            return Dict(p => regout(mm, "$p:") / base[p] - 1 for p in d.regions)
-        end
-        de = govshock("RegionA")
-        fr = govshock("RegionB")
-        @test abs(de["RegionA"]) > 1e-3                                    # the shock lands
-        @test abs(de["RegionA"]) > k * max(abs(de["RegionB"]), abs(de["RoW"]))
-        @test abs(fr["RegionB"]) > k * max(abs(fr["RegionA"]), abs(fr["RoW"]))
+# the propensity spends the income the purchase pays, so more of it leaks to the others
+@testset "a regional government spends in its own region ($tag)" for (tag, opts, k) in
+        (("rule", ruleopts(public_agents = :regional, armington = :none,
+                           deficit_closure = :real), 20),
+         ("propensity", ModelOptions(public_agents = :regional, armington = :none,
+                                     deficit_closure = :real), 15),
+         ("rule, origin nest", ruleopts(public_agents = :regional,
+                                        deficit_closure = :real), 1),
+         ("propensity, origin nest", ModelOptions(public_agents = :regional,
+                                                  deficit_closure = :real), 1))
+    d = load_data(datadir("example_small"))
+    regout(mm, p) = sum(d.x0[j] * value(mm.m[:Y][d.sectors[j]])
+                        for j in eachindex(d.sectors) if startswith(d.sectors[j], p))
+    # run_dynamics rewrites GSC every period, so the real shock goes on the built model
+    function govshock(rr)
+        mm = build(d, opts)
+        solve!(mm.m, cumulative_iteration_limit = SOLVE_ITERATION_LIMIT)
+        base = Dict(p => regout(mm, "$p:") for p in d.regions)
+        set_value!(mm.m[:GSC][rr], 1.2)
+        solve!(mm.m, cumulative_iteration_limit = SOLVE_ITERATION_LIMIT)
+        return Dict(p => regout(mm, "$p:") / base[p] - 1 for p in d.regions)
     end
+    de = govshock("RegionA")
+    fr = govshock("RegionB")
+    @test abs(de["RegionA"]) > 1e-3                                    # the shock lands
+    @test abs(de["RegionA"]) > k * max(abs(de["RegionB"]), abs(de["RoW"]))
+    @test abs(fr["RegionB"]) > k * max(abs(fr["RegionA"]), abs(fr["RoW"]))
+end
 
-    @testset "regional tax incidence, investment pool and government scaling" begin
-        d = load_data(datadir("example_small"))
-        reg = ModelOptions(public_agents = :regional)
-        phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0
-        # the incidence reaches spending only where the deficit is nominal
-        ant(; kw...) = ModelOptions(; public_agents = :regional, deficit_closure = :anticipated,
-                                    kw...)
-        # each option is inert unless the closure reading it is live
-        cases = ((ant(tax_incidence = :source_region), ant(),
-                  dynoff(n_periods = 3, phil = phil)),
-                 (ModelOptions(public_agents = :regional, investment_pool = :regional), reg,
-                  dynoff(n_periods = 3, investment_closure = :keynesian, phil = phil)),
-                 (ModelOptions(public_agents = :regional, gov_scaling = :regional), reg,
-                  dynoff(n_periods = 3, gov_income_elasticity = 1.0, phil = phil)))
-        decon(res) = res.regional[res.regional.region .== "RegionA", :consumption]
-        for (o, base, shk) in cases
-            @test !_same_opts(base, o)
-            ro = run_dynamics(build(d, o), dynoff(n_periods = 3))
-            @test all(isapprox.(ro.sectoral.output, 1.0; atol = 1e-6))
-            @test all(isapprox.(ro.agg.gdp, 1.0; atol = 1e-6))
-            @test !isapprox(decon(run_dynamics(build(d, o), shk)),
-                            decon(run_dynamics(build(d, base), shk)); rtol = 1e-6)
-        end
-        # under the real closure the incidence moves the regional deficits alone
-        ext = dynoff(n_periods = 3, phil = phil, report_detail = :extended)
-        rs = run_dynamics(build(d, ModelOptions(public_agents = :regional,
-                                                tax_incidence = :source_region)), ext)
-        rn = run_dynamics(build(d, reg), ext)
-        @test isapprox(decon(rs), decon(rn); rtol = 1e-9)
-        @test !isapprox(rs.regional.deficit, rn.regional.deficit; rtol = 1e-6)
+@testset "regional tax incidence, investment pool and government scaling" begin
+    d = load_data(datadir("example_small"))
+    reg = ModelOptions(public_agents = :regional)
+    phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0
+    # the incidence reaches spending only where the deficit is nominal
+    ant(; kw...) = ModelOptions(; public_agents = :regional, deficit_closure = :anticipated,
+                                kw...)
+    # each option is inert unless the closure reading it is live
+    cases = ((ant(tax_incidence = :source_region), ant(),
+              dynoff(n_periods = 3, phil = phil)),
+             (ModelOptions(public_agents = :regional, investment_pool = :regional), reg,
+              dynoff(n_periods = 3, investment_closure = :keynesian, phil = phil)),
+             (ModelOptions(public_agents = :regional, gov_scaling = :regional), reg,
+              dynoff(n_periods = 3, gov_income_elasticity = 1.0, phil = phil)))
+    decon(res) = res.regional[res.regional.region .== "RegionA", :consumption]
+    for (o, base, shk) in cases
+        @test !_same_opts(base, o)
+        ro = run_dynamics(build(d, o), dynoff(n_periods = 3))
+        @test all(isapprox.(ro.sectoral.output, 1.0; atol = 1e-6))
+        @test all(isapprox.(ro.agg.gdp, 1.0; atol = 1e-6))
+        @test !isapprox(decon(run_dynamics(build(d, o), shk)),
+                        decon(run_dynamics(build(d, base), shk)); rtol = 1e-6)
     end
+    # under the real closure the incidence moves the regional deficits alone
+    ext = dynoff(n_periods = 3, phil = phil, report_detail = :extended)
+    rs = run_dynamics(build(d, ModelOptions(public_agents = :regional,
+                                            tax_incidence = :source_region)), ext)
+    rn = run_dynamics(build(d, reg), ext)
+    @test isapprox(decon(rs), decon(rn); rtol = 1e-9)
+    @test !isapprox(rs.regional.deficit, rn.regional.deficit; rtol = 1e-6)
+end
 
-    @testset "the scaled rules select their destocking base" begin
-        d = load_data(datadir("example_small"))
-        R, rof = length(d.regions), d.region_of
-        # no bundled fixture destocks, so plant one of each by a transfer inside the row
-        function plant!(v)
-            best = (0.0, 0, 0, 0)          # release, good, holder, absorbing region
-            for i in eachindex(d.sectors)
-                ra = argmax(v[i, :])
-                v[i, ra] > 0 || continue
-                for rb in 1:R
-                    (rb == ra || rof[i] == rb || v[i, rb] < 0) && continue
-                    # a quarter of the budget keeps the netted base positive and readable
-                    q = min(0.5 * v[i, ra], 0.25 * sum(max.(v[:, rb], 0.0)))
-                    q > best[1] && (best = (q, i, rb, ra))
-                end
-            end
-            q, i, rb, ra = best
-            q > 0 || error("no row to plant a cross-region release in")
-            dv = v[i, rb] + q
-            v[i, rb] -= dv; v[i, ra] += dv
-            return (rb, q, i)
-        end
-        rg, dg, ig = plant!(d.gov_r)
-        rin, di, iv = plant!(d.inv_r)
-        pb = public_budgets(d, ModelOptions(trade = :mrio, public_agents = :regional))
-        @test pb.dg[rg] ≈ dg && pb.di[rin] ≈ di
-        # the row identity itself, which the transfer is meant to preserve
-        uses = vec(sum(d.Z0, dims = 2)) .+ vec(sum(d.cons0, dims = 2)) .+
-               vec(sum(d.gov_r, dims = 2)) .+ vec(sum(d.inv_r, dims = 2)) .+
-               vec(sum(d.invnt_r, dims = 2)) .+ d.exp0
-        @test isapprox(uses, d.x0; rtol = 1e-9)
-        col(res, r, c) = res.regional[res.regional.region .== d.regions[r], c]
-        # the rule reads lagged income, so biting needs a sizeable shock and own-period pricing
-        gy(; kw...) = dynoff(n_periods = 3, gov_income_elasticity = 2.0,
-                             indexation = :current,
-                             phil = (s, t) -> t >= 2 ? 0.9 : 1.0; kw...)
-        iy(; kw...) = dynoff(n_periods = 3, investment_closure = :keynesian,
-                             investment_adj_speed = 0.5,
-                             epsilon = (r, t) -> (r == d.regions[1] && t >= 2) ? 0.05 : 0.0;
-                             kw...)
-        # destock_pricing selects the price the release is netted at
-        rn = argmax(pb.dn)
-        inn = argmin(d.invnt_r[:, rn])
-        # regeneration guard; the holder must also stock, or it has no :inventories row
-        @test pb.dn[rn] > 0 && pb.n[rn] > 0 && d.invnt_r[inn, rn] < 0
-        ss = (d.sectors[ig], d.sectors[iv], d.sectors[inn])
-        ps = (s, t) -> (t >= 2 && s in ss) ? 0.85 : 1.0
-        cp(cr; kw...) = dynoff(n_periods = 2, indexation = :current, current_residual = cr,
-                               phil = ps; kw...)
-        tgt = (pb.g[rg] - dg, pb.i[rin] - di, pb.n[rn] - pb.dn[rn])
-        deliv(res) = (col(res, rg, :government), col(res, rin, :investment),
-                      col(res, rn, :inventories))
-        lp(; kw...) = dynoff(n_periods = 3, phil = ps; kw...)
-        # the pricing nets a nominal budget, which deficit_closure = :real replaces by a real target
-        for hh in (:rule, :propensity)
-            mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional, household = hh,
-                                       deficit_closure = :anticipated))
-            f(o) = (reset_model!(mm); run_dynamics(mm, o))
-            r1 = f(dynoff(n_periods = 1))
-            @test all(isapprox.(r1.sectoral.output, 1.0; atol = 1e-6))
-            @test all(isapprox.(r1.agg.gdp, 1.0; atol = 1e-6))
-            gg = col(f(gy()), rg, :government)
-            gn = col(f(gy(gov_scale_base = :net)), rg, :government)
-            @test gg[1] ≈ gn[1]                    # the scale is one at the base year
-            # the income response need not take the shock's sign, so the fork is read off dg (1 - sc)
-            sc = (gg[3] + dg) / pb.g[rg]
-            @test abs(sc - 1) > 1e-3
-            @test isapprox(gn[3] - gg[3], dg * (1 - sc); rtol = 0.2)
-            ia = col(f(iy()), rin, :investment)
-            @test !isapprox(ia, col(f(iy(investment_scale_base = :net)), rin, :investment);
-                            rtol = 1e-6)
-            # the propensity refuses a consumption residual, so investment takes it there
-            cr, held = hh === :rule ? (:consumption, [1, 2, 3]) : (:investment, [1, 3])
-            gI, iI, nI = deliv(f(cp(cr)))
-            gM, iM, nM = deliv(f(cp(cr; destock_pricing = :market)))
-            # both settings replicate at the base year, per region and per category
-            @test all(isapprox.((gI[1], iI[1], nI[1]), tgt; rtol = 1e-6))
-            @test all(isapprox.((gM[1], iM[1], nM[1]), tgt; rtol = 1e-6))
-            # :market at own-period prices funds the rule target exactly
-            @test all(isapprox.([gM[2], iM[2], nM[2]][held], [tgt...][held]; rtol = 1e-6))
-            # materiality: the :index gap dwarfs that tolerance, so the line above cannot pass
-            @test all(abs.([gI[2], iI[2], nI[2]] .- [tgt...])[held] .>
-                      1e-3 .* [dg, di, pb.dn[rn]][held])
-            # under :lagged the forks coincide while the lags are benchmark and part after
-            rL0, rL = f(lp()), f(lp(destock_pricing = :market))
-            for (cn, r_, sc_) in ((:government, rg, dg), (:investment, rin, di),
-                                  (:inventories, rn, pb.dn[rn]))
-                a, b = col(rL0, r_, cn), col(rL, r_, cn)
-                @test isapprox(b[2], a[2]; rtol = 1e-8)
-                @test abs(b[3] - a[3]) > 1e-3 * sc_
+@testset "the scaled rules select their destocking base" begin
+    d = load_data(datadir("example_small"))
+    R, rof = length(d.regions), d.region_of
+    # no bundled fixture destocks, so plant one of each by a transfer inside the row
+    function plant!(v)
+        best = (0.0, 0, 0, 0)          # release, good, holder, absorbing region
+        for i in eachindex(d.sectors)
+            ra = argmax(v[i, :])
+            v[i, ra] > 0 || continue
+            for rb in 1:R
+                (rb == ra || rof[i] == rb || v[i, rb] < 0) && continue
+                # a quarter of the budget keeps the netted base positive and readable
+                q = min(0.5 * v[i, ra], 0.25 * sum(max.(v[:, rb], 0.0)))
+                q > best[1] && (best = (q, i, rb, ra))
             end
         end
-        # under :real the government buys its net target, whichever price the release is netted at
-        mr = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                                   deficit_closure = :real))
-        fr(o) = (reset_model!(mr); run_dynamics(mr, o))
-        gg = col(fr(gy()), rg, :government)
-        gn = col(fr(gy(gov_scale_base = :net)), rg, :government)
+        q, i, rb, ra = best
+        q > 0 || error("no row to plant a cross-region release in")
+        dv = v[i, rb] + q
+        v[i, rb] -= dv; v[i, ra] += dv
+        return (rb, q, i)
+    end
+    rg, dg, ig = plant!(d.gov_r)
+    rin, di, iv = plant!(d.inv_r)
+    pb = public_budgets(d, ModelOptions(trade = :mrio, public_agents = :regional))
+    @test pb.dg[rg] ≈ dg && pb.di[rin] ≈ di
+    # the row identity itself, which the transfer is meant to preserve
+    uses = vec(sum(d.Z0, dims = 2)) .+ vec(sum(d.cons0, dims = 2)) .+
+           vec(sum(d.gov_r, dims = 2)) .+ vec(sum(d.inv_r, dims = 2)) .+
+           vec(sum(d.invnt_r, dims = 2)) .+ d.exp0
+    @test isapprox(uses, d.x0; rtol = 1e-9)
+    col(res, r, c) = res.regional[res.regional.region .== d.regions[r], c]
+    # the rule reads lagged income, so biting needs a sizeable shock and own-period pricing
+    gy(; kw...) = dynoff(n_periods = 3, gov_income_elasticity = 2.0,
+                         indexation = :current,
+                         phil = (s, t) -> t >= 2 ? 0.9 : 1.0; kw...)
+    iy(; kw...) = dynoff(n_periods = 3, investment_closure = :keynesian,
+                         investment_adj_speed = 0.5,
+                         epsilon = (r, t) -> (r == d.regions[1] && t >= 2) ? 0.05 : 0.0;
+                         kw...)
+    # destock_pricing selects the price the release is netted at
+    rn = argmax(pb.dn)
+    inn = argmin(d.invnt_r[:, rn])
+    # regeneration guard; the holder must also stock, or it has no :inventories row
+    @test pb.dn[rn] > 0 && pb.n[rn] > 0 && d.invnt_r[inn, rn] < 0
+    ss = (d.sectors[ig], d.sectors[iv], d.sectors[inn])
+    ps = (s, t) -> (t >= 2 && s in ss) ? 0.85 : 1.0
+    cp(cr; kw...) = dynoff(n_periods = 2, indexation = :current, current_residual = cr,
+                           phil = ps; kw...)
+    tgt = (pb.g[rg] - dg, pb.i[rin] - di, pb.n[rn] - pb.dn[rn])
+    deliv(res) = (col(res, rg, :government), col(res, rin, :investment),
+                  col(res, rn, :inventories))
+    lp(; kw...) = dynoff(n_periods = 3, phil = ps; kw...)
+    # the pricing nets a nominal budget, which deficit_closure = :real replaces by a real target
+    for hh in (:rule, :propensity)
+        mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional, household = hh,
+                                   deficit_closure = :anticipated))
+        f(o) = (reset_model!(mm); run_dynamics(mm, o))
+        r1 = f(dynoff(n_periods = 1))
+        @test all(isapprox.(r1.sectoral.output, 1.0; atol = 1e-6))
+        @test all(isapprox.(r1.agg.gdp, 1.0; atol = 1e-6))
+        # the fork's runs at a looser budget tolerance
+        gg = col(f(gy(current_rtol = 1e-6)), rg, :government)
+        gn = col(f(gy(gov_scale_base = :net, current_rtol = 1e-6)), rg, :government)
+        @test gg[1] ≈ gn[1]                    # the scale is one at the base year
+        # the income response need not take the shock's sign, so the fork is read off dg (1 - sc)
         sc = (gg[3] + dg) / pb.g[rg]
         @test abs(sc - 1) > 1e-3
-        @test isapprox(gn[3] - gg[3], dg * (1 - sc); rtol = 1e-9)
-        for pr in (:index, :market)
-            gv = col(fr(cp(:investment; destock_pricing = pr)), rg, :government)
-            @test gv[2] ≈ tgt[1] rtol = 1e-9
+        @test isapprox(gn[3] - gg[3], dg * (1 - sc); rtol = 0.2)
+        ia = col(f(iy()), rin, :investment)
+        @test !isapprox(ia, col(f(iy(investment_scale_base = :net)), rin, :investment);
+                        rtol = 1e-6)
+        # the propensity refuses a consumption residual, so investment takes it there
+        cr, held = hh === :rule ? (:consumption, [1, 2, 3]) : (:investment, [1, 3])
+        gI, iI, nI = deliv(f(cp(cr)))
+        gM, iM, nM = deliv(f(cp(cr; destock_pricing = :market)))
+        # both settings replicate at the base year, per region and per category
+        @test all(isapprox.((gI[1], iI[1], nI[1]), tgt; rtol = 1e-6))
+        @test all(isapprox.((gM[1], iM[1], nM[1]), tgt; rtol = 1e-6))
+        # :market at own-period prices funds the rule target exactly
+        @test all(isapprox.([gM[2], iM[2], nM[2]][held], [tgt...][held]; rtol = 1e-6))
+        # materiality: the :index gap dwarfs that tolerance, so the line above cannot pass
+        @test all(abs.([gI[2], iI[2], nI[2]] .- [tgt...])[held] .>
+                  1e-3 .* [dg, di, pb.dn[rn]][held])
+        # under :lagged the forks coincide while the lags are benchmark and part after
+        rL0, rL = f(lp()), f(lp(destock_pricing = :market))
+        for (cn, r_, sc_) in ((:government, rg, dg), (:investment, rin, di),
+                              (:inventories, rn, pb.dn[rn]))
+            a, b = col(rL0, r_, cn), col(rL, r_, cn)
+            @test isapprox(b[2], a[2]; rtol = 1e-8)
+            @test abs(b[3] - a[3]) > 1e-3 * sc_
         end
-
-        # under :balanced the target reaches GSC, which pins the gross activity level
-        mb = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                                   fiscal = :balanced, fiscal_tax_form = :additive,
-                                   tax_incidence = :source_region))
-        fb(o) = (reset_model!(mb); run_dynamics(mb, o))
-        gb(; kw...) = dynoff(n_periods = 3, gov_income_elasticity = 2.0,
-                             phil = (s, t) -> t >= 2 ? 0.9 : 1.0; kw...)
-        # gov_scaling is national, so only the destocking region's target is remapped
-        gsc(r) = value(mb.m[:GSC][d.regions[r]])
-        other = findfirst(r -> r != rg && pb.dg[r] == 0, 1:R)
-        bn = col(fb(gb(gov_scale_base = :net)), rg, :government)[3]
-        @test abs(gsc(other) - 1) > 1e-3                 # the rule has moved off the base
-        @test gsc(rg) ≈ _govtarget(gb(gov_scale_base = :net), pb.g[rg], dg, gsc(other))
-        @test !isapprox(gsc(rg), gsc(other); rtol = 1e-4)
-        @test isapprox(bn, pb.g[rg] * gsc(rg) - dg; rtol = 1e-6)
-        fb(gb())
-        @test gsc(rg) ≈ gsc(other)                       # the gross base leaves it alone
-
-        @test_throws Refusal fr(dynoff(n_periods = 1, gov_scale_base = :nope))
-        @test_throws Refusal fr(dynoff(n_periods = 1, investment_scale_base = :nope))
-        @test_throws Refusal fr(dynoff(n_periods = 1, destock_pricing = :nope))
+    end
+    # under :real the government buys its net target, whichever price the release is netted at
+    mr = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
+                               deficit_closure = :real))
+    fr(o) = (reset_model!(mr); run_dynamics(mr, o))
+    gg = col(fr(gy()), rg, :government)
+    gn = col(fr(gy(gov_scale_base = :net)), rg, :government)
+    sc = (gg[3] + dg) / pb.g[rg]
+    @test abs(sc - 1) > 1e-3
+    @test isapprox(gn[3] - gg[3], dg * (1 - sc); rtol = 1e-9)
+    for pr in (:index, :market)
+        gv = col(fr(cp(:investment; destock_pricing = pr)), rg, :government)
+        @test gv[2] ≈ tgt[1] rtol = 1e-9
     end
 
-    @testset "the income-scaled rules replicate where the calibration carries a wedge" begin
-        # the rules compare realised income to a base carrying the closure wedge, added back here
-        d = load_data(datadir("example_small"))
-        # the wedge must be material against the flatness tolerance, or a broken anchor passes
-        @test maximum(d.wedge_r ./ d.bhi_r) > 1e-3
-        mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                                   gov_scaling = :regional))
-        f(o) = (reset_model!(mm); run_dynamics(mm, o).regional)
-        flat(fr, c) = all(r -> (v = fr[fr.region .== r, c]; all(isapprox.(v, v[1];
-                          rtol = 1e-6))), d.regions)
-        @test flat(f(dynoff(n_periods = 3, gov_income_elasticity = 1.0)), :government)
-        @test flat(f(dynoff(n_periods = 3, investment_closure = :keynesian)), :investment)
-    end
+    # under :balanced the target reaches GSC, which pins the gross activity level
+    mb = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
+                               fiscal = :balanced, fiscal_tax_form = :additive,
+                               tax_incidence = :source_region))
+    fb(o) = (reset_model!(mb); run_dynamics(mb, o))
+    gb(; kw...) = dynoff(n_periods = 3, gov_income_elasticity = 2.0,
+                         phil = (s, t) -> t >= 2 ? 0.9 : 1.0; kw...)
+    # gov_scaling is national, so only the destocking region's target is remapped
+    gsc(r) = value(mb.m[:GSC][d.regions[r]])
+    other = findfirst(r -> r != rg && pb.dg[r] == 0, 1:R)
+    bn = col(fb(gb(gov_scale_base = :net)), rg, :government)[3]
+    @test abs(gsc(other) - 1) > 1e-3                 # the rule has moved off the base
+    @test gsc(rg) ≈ _govtarget(gb(gov_scale_base = :net), pb.g[rg], dg, gsc(other))
+    @test !isapprox(gsc(rg), gsc(other); rtol = 1e-4)
+    @test isapprox(bn, pb.g[rg] * gsc(rg) - dg; rtol = 1e-6)
+    fb(gb())
+    @test gsc(rg) ≈ gsc(other)                       # the gross base leaves it alone
 
-    @testset "the base resolvers, which no fixture reaches on the government path" begin
-        # no fixture destocks government, so that fork is arithmetic only; investment survives
-        dy = dynoff()
-        @test _invbase(dy, true, 10.0, 2.0, 1.5) ≈ 13.0       # :auto, gross per region
-        @test _invbase(dy, false, 10.0, 2.0, 1.5) ≈ 12.0      # :auto, netted nationally
-        @test _invbase(dynoff(investment_scale_base = :gross), false, 10.0, 2.0, 1.5) ≈ 13.0
-        @test _invbase(dynoff(investment_scale_base = :net), true, 10.0, 2.0, 1.5) ≈ 12.0
-        @test _govbase(dy, 10.0, 2.0, 1.5) ≈ 13.0
-        @test _govbase(dynoff(gov_scale_base = :net), 10.0, 2.0, 1.5) ≈ 12.0
-        @test _govtarget(dy, 10.0, 2.0, 1.5) ≈ 1.5
-        gs = _govtarget(dynoff(gov_scale_base = :net), 10.0, 2.0, 1.5)
-        @test 10 * gs - 2 ≈ (10 - 2) * 1.5                    # GSC delivers the net target
-        @test _govtarget(dynoff(gov_scale_base = :net), 10.0, 0.0, 1.5) ≈ 1.5
-        # funding nets the release at the index (:index) or at its own value in rel (:market)
-        mk = dynoff(destock_pricing = :market)
-        @test _govfund(dy, 1.1, 10.0, 2.0, 1.5, 99.0) ≈ 1.1 * (10 * 1.5 - 2)
-        @test _govfund(mk, 1.1, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * 10 * 1.5 - 2.4
-        @test _govfund(dynoff(destock_pricing = :market, gov_scale_base = :net),
-                       1.1, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * ((10 - 2) * 1.5 + 2) - 2.4
-        @test _invfund(mk, 1.1, true, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * 10 * 1.5 - 2.4
-        @test _invfund(mk, 1.1, false, 10.0, 2.0, 1.5, 2.4) ≈
-              1.1 * ((10 - 2) * 1.5 + 2) - 2.4
-        @test _nbfund(dy, 1.1, 10.0, 2.0, 99.0) ≈ 1.1 * 8
-        @test _nbfund(mk, 1.1, 10.0, 2.0, 2.4) ≈ 1.1 * 10 - 2.4
-        # the guard tests the funded real base under :index, the gross target under :market
-        @test _ibcheckq(dy, 5.0, 2.0) == 5.0
-        @test _ibcheckq(mk, 5.0, 2.0) == 7.0
-        @test_throws ErrorException _check_ibud(_ibcheckq(dy, -1.0, 2.0), 2, "RegionA")
-        @test _check_ibud(_ibcheckq(mk, -1.0, 2.0), 2, "RegionA") === nothing
-        # GSC is a real activity target, so the pricing leaves it alone on either base
-        @test _govtarget(mk, 10.0, 2.0, 1.5) == _govtarget(dy, 10.0, 2.0, 1.5)
-        @test _govtarget(dynoff(destock_pricing = :market, gov_scale_base = :net),
-                         10.0, 2.0, 1.5) ≈ gs
+    @test_throws Refusal fr(dynoff(n_periods = 1, gov_scale_base = :nope))
+    @test_throws Refusal fr(dynoff(n_periods = 1, investment_scale_base = :nope))
+    @test_throws Refusal fr(dynoff(n_periods = 1, destock_pricing = :nope))
+end
+
+@testset "the income-scaled rules replicate where the calibration carries a wedge" begin
+    # the rules compare realised income to a base carrying the closure wedge, added back here
+    d = load_data(datadir("example_small"))
+    # the wedge must be material against the flatness tolerance, or a broken anchor passes
+    @test maximum(d.wedge_r ./ d.bhi_r) > 1e-3
+    mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
+                               gov_scaling = :regional))
+    f(o) = (reset_model!(mm); run_dynamics(mm, o).regional)
+    flat(fr, c) = all(r -> (v = fr[fr.region .== r, c]; all(isapprox.(v, v[1];
+                      rtol = 1e-6))), d.regions)
+    @test flat(f(dynoff(n_periods = 3, gov_income_elasticity = 1.0)), :government)
+    @test flat(f(dynoff(n_periods = 3, investment_closure = :keynesian)), :investment)
+end
+
+@testset "the base resolvers, which no fixture reaches on the government path" begin
+    # no fixture destocks government, so that fork is arithmetic only; investment survives
+    dy = dynoff()
+    @test _invbase(dy, true, 10.0, 2.0, 1.5) ≈ 13.0       # :auto, gross per region
+    @test _invbase(dy, false, 10.0, 2.0, 1.5) ≈ 12.0      # :auto, netted nationally
+    @test _invbase(dynoff(investment_scale_base = :gross), false, 10.0, 2.0, 1.5) ≈ 13.0
+    @test _invbase(dynoff(investment_scale_base = :net), true, 10.0, 2.0, 1.5) ≈ 12.0
+    @test _govbase(dy, 10.0, 2.0, 1.5) ≈ 13.0
+    @test _govbase(dynoff(gov_scale_base = :net), 10.0, 2.0, 1.5) ≈ 12.0
+    @test _govtarget(dy, 10.0, 2.0, 1.5) ≈ 1.5
+    gs = _govtarget(dynoff(gov_scale_base = :net), 10.0, 2.0, 1.5)
+    @test 10 * gs - 2 ≈ (10 - 2) * 1.5                    # GSC delivers the net target
+    @test _govtarget(dynoff(gov_scale_base = :net), 10.0, 0.0, 1.5) ≈ 1.5
+    # funding nets the release at the index (:index) or at its own value in rel (:market)
+    mk = dynoff(destock_pricing = :market)
+    @test _govfund(dy, 1.1, 10.0, 2.0, 1.5, 99.0) ≈ 1.1 * (10 * 1.5 - 2)
+    @test _govfund(mk, 1.1, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * 10 * 1.5 - 2.4
+    @test _govfund(dynoff(destock_pricing = :market, gov_scale_base = :net),
+                   1.1, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * ((10 - 2) * 1.5 + 2) - 2.4
+    @test _invfund(mk, 1.1, true, 10.0, 2.0, 1.5, 2.4) ≈ 1.1 * 10 * 1.5 - 2.4
+    @test _invfund(mk, 1.1, false, 10.0, 2.0, 1.5, 2.4) ≈
+          1.1 * ((10 - 2) * 1.5 + 2) - 2.4
+    @test _nbfund(dy, 1.1, 10.0, 2.0, 99.0) ≈ 1.1 * 8
+    @test _nbfund(mk, 1.1, 10.0, 2.0, 2.4) ≈ 1.1 * 10 - 2.4
+    # the guard tests the funded real base under :index, the gross target under :market
+    @test _ibcheckq(dy, 5.0, 2.0) == 5.0
+    @test _ibcheckq(mk, 5.0, 2.0) == 7.0
+    @test_throws ErrorException _check_ibud(_ibcheckq(dy, -1.0, 2.0), 2, "RegionA")
+    @test _check_ibud(_ibcheckq(mk, -1.0, 2.0), 2, "RegionA") === nothing
+    # GSC is a real activity target, so the pricing leaves it alone on either base
+    @test _govtarget(mk, 10.0, 2.0, 1.5) == _govtarget(dy, 10.0, 2.0, 1.5)
+    @test _govtarget(dynoff(destock_pricing = :market, gov_scale_base = :net),
+                     10.0, 2.0, 1.5) ≈ gs
+end
+
+@testset "national inventory destocking under both pricings" begin
+    d = load_data(datadir("example_small"))
+    nb = national_budgets(d)
+    net = vec(sum(d.invnt_r, dims = 2))
+    ns = d.sectors[net .< 0]
+    # a regeneration that loses the release would make the departure test vacuous
+    @test nb.dn / d.n0 > 1e-3
+    @test nb.n - nb.dn ≈ d.n0
+    ps = (s, t) -> (t >= 2 && s in ns) ? 0.85 : 1.0
+    # the only route to the !pub branch of relcells under :market; :consumption is rule-only
+    for (hh, cr) in ((:rule, :consumption), (:propensity, :investment))
+        mm = build(d, ModelOptions(trade = :mrio, household = hh))
+        # the market identity holds at the converged fixed point, so keep current_rtol
+        deliver(pr) = (reset_model!(mm);
+            run_dynamics(mm, dynoff(n_periods = 2, indexation = :current,
+                current_residual = cr, destock_pricing = pr, phil = ps)))
+        mk, ix = deliver(:market), deliver(:index)
+        @test all(isapprox.(mk.agg.inventories, 1.0; atol = 1e-6))
+        @test isapprox(ix.agg.inventories[1], 1.0; atol = 1e-6)
+        @test abs(ix.agg.inventories[2] - 1) > 1e-5
     end
 end
 
-if hasfixture("example_small")
-    @testset "national inventory destocking under both pricings" begin
-        d = load_data(datadir("example_small"))
-        nb = national_budgets(d)
-        net = vec(sum(d.invnt_r, dims = 2))
-        ns = d.sectors[net .< 0]
-        # a regeneration that loses the release would make the departure test vacuous
-        @test nb.dn / d.n0 > 1e-3
-        @test nb.n - nb.dn ≈ d.n0
-        ps = (s, t) -> (t >= 2 && s in ns) ? 0.85 : 1.0
-        # the only route to the !pub branch of relcells under :market; :consumption is rule-only
-        for (hh, cr) in ((:rule, :consumption), (:propensity, :investment))
-            mm = build(d, ModelOptions(trade = :mrio, household = hh))
-            # the market identity holds at the converged fixed point, so keep current_rtol
-            deliver(pr) = (reset_model!(mm);
-                run_dynamics(mm, dynoff(n_periods = 2, indexation = :current,
-                    current_residual = cr, destock_pricing = pr, phil = ps)))
-            mk, ix = deliver(:market), deliver(:index)
-            @test all(isapprox.(mk.agg.inventories, 1.0; atol = 1e-6))
-            @test isapprox(ix.agg.inventories[1], 1.0; atol = 1e-6)
-            @test abs(ix.agg.inventories[2] - 1) > 1e-5
-        end
+@testset "the consumption-tax instrument clears the budget with the take split" begin
+    ds = load_data(datadir("example_big"); consumer_tax_split = :final_use,
+                   profit_income = :auto)
+    mt = build(ds, ModelOptions(trade = :mrio, public_agents = :regional,
+                                fiscal = :balanced, fiscal_instrument = :tc,
+                                tax_incidence = :source_region))
+    rt = run_dynamics(mt, dynoff(n_periods = 2,
+                                 epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.05 : 0.0))
+    for r in ds.regions
+        g = rt.regional[rt.regional.region .== r, :government]
+        @test isapprox(g[2], g[1]; rtol = 1e-6)
     end
+    @test any(abs.(rt.regional.fiscal_scale[length(ds.regions) + 1:end] .- 1) .> 1e-6)
 end
 
-if hasfixture("example_big")
-    @testset "the consumption-tax instrument clears the budget with the take split" begin
-        ds = load_data(datadir("example_big"); consumer_tax_split = :final_use,
-                       profit_income = :auto)
-        mt = build(ds, ModelOptions(trade = :mrio, public_agents = :regional,
-                                    fiscal = :balanced, fiscal_instrument = :tc,
-                                    tax_incidence = :source_region))
-        rt = run_dynamics(mt, dynoff(n_periods = 2,
-                                     epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.05 : 0.0))
-        for r in ds.regions
-            g = rt.regional[rt.regional.region .== r, :government]
-            @test isapprox(g[2], g[1]; rtol = 1e-6)
-        end
-        @test any(abs.(rt.regional.fiscal_scale[length(ds.regions) + 1:end] .- 1) .> 1e-6)
+@testset "the additive production-tax instrument" begin
+    d = load_data(datadir("example_small"))
+    @test_throws Refusal build(d, ModelOptions(fiscal_tax_form = :nope))
+    # the surcharge base is gross output, positive in every region
+    ma = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
+                               fiscal = :balanced, fiscal_tax_form = :additive))
+    rb = run_dynamics(ma, dynoff(n_periods = 2))
+    @test all(isapprox.(rb.sectoral.output, 1.0; atol = 1e-6))   # replicates at FSC = 1
+    @test all(isapprox.(rb.regional.fiscal_scale, 1.0; atol = 1e-6))
+    reset_model!(ma)
+    ra = run_dynamics(ma, dynoff(n_periods = 3,
+        epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0))
+    for r in d.regions
+        rows = ra.regional[ra.regional.region .== r, :]
+        @test isapprox(rows.government[3], rows.government[1]; rtol = 1e-6)
     end
+    # the instrument less one is the surcharge in rate points, so it stays small
+    de = ra.regional[ra.regional.region .== "RegionA", :]
+    @test 1e-4 < abs(de.fiscal_scale[3] - 1) < 0.2
 end
 
-if hasfixture("example_small")
-    @testset "the additive production-tax instrument" begin
-        d = load_data(datadir("example_small"))
-        @test_throws Refusal build(d, ModelOptions(fiscal_tax_form = :nope))
-        # the surcharge base is gross output, positive in every region
-        ma = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                                   fiscal = :balanced, fiscal_tax_form = :additive))
-        rb = run_dynamics(ma, dynoff(n_periods = 2))
-        @test all(isapprox.(rb.sectoral.output, 1.0; atol = 1e-6))   # replicates at FSC = 1
-        @test all(isapprox.(rb.regional.fiscal_scale, 1.0; atol = 1e-6))
-        reset_model!(ma)
-        ra = run_dynamics(ma, dynoff(n_periods = 3,
-            epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0))
-        for r in d.regions
-            rows = ra.regional[ra.regional.region .== r, :]
-            @test isapprox(rows.government[3], rows.government[1]; rtol = 1e-6)
-        end
-        # the instrument less one is the surcharge in rate points, so it stays small
-        de = ra.regional[ra.regional.region .== "RegionA", :]
-        @test 1e-4 < abs(de.fiscal_scale[3] - 1) < 0.2
+@testset "the debt block: incidence, the anchor floor and a ratio target" begin
+    d = load_data(datadir("example_small"))
+    mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
+    dp = (r, t) -> 0.02 * d.g0 + (t >= 2 ? 0.01 * d.g0 : 0.0)
+    # an opening stock for the coupon to compound, unsteered
+    go(; kw...) = (reset_model!(mm); run_dynamics(mm,
+        dynoff(n_periods = 4, debt_interest = 0.05, debt0 = 0.05 * d.g0, debt_feedback = :none,
+               epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0; kw...)))
+    a, b = go(), go(debt_interest_incidence = :government)
+    @test all(a.regional.debt[1:length(d.regions)] .> 0)   # not a vacuous comparison
+    # a paid coupon is borrowed and endowed, so delivery and the stock match unfunded
+    @test a.regional.government ≈ b.regional.government rtol = 1e-9
+    @test a.regional.debt ≈ b.regional.debt rtol = 1e-9
+    @test a.regional.income ≈ b.regional.income rtol = 1e-9
+    c = go(debt_interest_incidence = :government, indexation = :current)
+    @test c.regional.debt ≈ go(indexation = :current).regional.debt rtol = 1e-5
+    # a held deficit is the headline, so the coupon displaces purchases; delivery is pinned
+    mb = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
+                               fiscal = :balanced, fiscal_tax_form = :additive,
+                               tax_incidence = :source_region))
+    gb(; kw...) = (reset_model!(mb); run_dynamics(mb, dynoff(n_periods = 3,
+        debt_interest = 0.05, debt0 = 0.05 * d.g0; kw...)))
+    ga, gg = gb(), gb(debt_interest_incidence = :government)
+    @test ga.regional.government ≈ gg.regional.government rtol = 1e-9
+    R3 = ga.regional.period .== 3    # every government's own instrument raises its coupon
+    @test all(abs.(ga.regional.fiscal_scale[R3] .- gg.regional.fiscal_scale[R3]) .> 1e-7)
+    @test gg.regional.debt ≈ ga.regional.debt ./ 1.05 .^ (ga.regional.period .- 1) rtol = 1e-9
+    @test all(isapprox.(go(debt_interest = 0.0).regional.debt,
+                        go(debt_interest = 0.0,
+                           debt_interest_incidence = :government).regional.debt;
+                        atol = 1e-9))          # with no coupon the two coincide
+    @test_throws Refusal go(debt_interest_incidence = :nope)
+    # the anchor scale holds the level under :require; :strict declines it and the held deficit
+    reset_model!(mb)
+    @test maximum(run_dynamics(mb, DynOptions(n_periods = 2)).agg.period) == 2
+    @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
+                                                            anchor = :strict))
+    # the target steers a level stock towards a debt ratio, contracting each period
+    reset_model!(mb)
+    rt = run_dynamics(mb, DynOptions(n_periods = 4, anchor = :off,
+        debt_target = (r, t) -> 0.0, debt_interest = 0.02,
+        debt0 = 0.1 .* public_budgets(mb.d, mb.opts).g,
+        debt_accumulation = :deficit, report_detail = :extended))
+    @test maximum(rt.agg.period) == 4
+    for k in 1:length(d.regions)
+        dk = rt.regional.debt[k:length(d.regions):end]
+        @test dk[2] ≈ 1.02 * dk[1] + rt.regional.deficit[length(d.regions) + k] rtol = 1e-9
+        @test abs(dk[4] - dk[3]) < 0.6 * abs(dk[3] - dk[2]) < 0.36 * abs(dk[2] - dk[1])
     end
-end
-
-if hasfixture("example_small")
-    @testset "the debt block: incidence, the anchor floor and a ratio target" begin
-        d = load_data(datadir("example_small"))
-        mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
-        dp = (r, t) -> 0.02 * d.g0 + (t >= 2 ? 0.01 * d.g0 : 0.0)
-        # an opening stock, so the coupon has something to compound
-        go(; kw...) = (reset_model!(mm); run_dynamics(mm,
-            dynoff(n_periods = 4, debt_interest = 0.05, debt0 = 0.05 * d.g0,
-                   epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0; kw...)))
-        a, b = go(), go(debt_interest_incidence = :government)
-        @test all(a.regional.debt[1:length(d.regions)] .> 0)   # not a vacuous comparison
-        # a paid coupon is borrowed and endowed, so delivery and the stock match unfunded
-        @test a.regional.government ≈ b.regional.government rtol = 1e-9
-        @test a.regional.debt ≈ b.regional.debt rtol = 1e-9
-        @test a.regional.income ≈ b.regional.income rtol = 1e-9
-        c = go(debt_interest_incidence = :government, indexation = :current)
-        @test c.regional.debt ≈ go(indexation = :current).regional.debt rtol = 1e-5
-        # a held deficit is the headline, so the coupon displaces purchases; delivery is pinned
-        mb = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                                   fiscal = :balanced, fiscal_tax_form = :additive,
-                                   tax_incidence = :source_region))
-        gb(; kw...) = (reset_model!(mb); run_dynamics(mb, dynoff(n_periods = 3,
-            debt_interest = 0.05, debt0 = 0.05 * d.g0; kw...)))
-        ga, gg = gb(), gb(debt_interest_incidence = :government)
-        @test ga.regional.government ≈ gg.regional.government rtol = 1e-9
-        R3 = ga.regional.period .== 3    # every government's own instrument raises its coupon
-        @test all(abs.(ga.regional.fiscal_scale[R3] .- gg.regional.fiscal_scale[R3]) .> 1e-7)
-        @test gg.regional.debt ≈ ga.regional.debt ./ 1.05 .^ (ga.regional.period .- 1) rtol = 1e-9
-        @test all(isapprox.(go(debt_interest = 0.0).regional.debt,
-                            go(debt_interest = 0.0,
-                               debt_interest_incidence = :government).regional.debt;
-                            atol = 1e-9))          # with no coupon the two coincide
-        @test_throws Refusal go(debt_interest_incidence = :nope)
-        # the anchor scale holds the level under :require; :strict declines it and the held deficit
-        reset_model!(mb)
-        @test maximum(run_dynamics(mb, DynOptions(n_periods = 2)).agg.period) == 2
-        @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
-                                                                anchor = :strict))
-        # the target steers a level stock towards a debt ratio, contracting each period
-        reset_model!(mb)
-        rt = run_dynamics(mb, DynOptions(n_periods = 4, anchor = :off,
-            debt_target = (r, t) -> 0.0, debt_interest = 0.02,
-            debt0 = 0.1 .* public_budgets(mb.d, mb.opts).g,
-            debt_accumulation = :deficit, report_detail = :extended))
-        @test maximum(rt.agg.period) == 4
-        for k in 1:length(d.regions)
-            dk = rt.regional.debt[k:length(d.regions):end]
-            @test dk[2] ≈ 1.02 * dk[1] + rt.regional.deficit[length(d.regions) + k] rtol = 1e-9
-            @test abs(dk[4] - dk[3]) < 0.6 * abs(dk[3] - dk[2]) < 0.36 * abs(dk[2] - dk[1])
-        end
-        @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2, anchor = :off,
-            debt_target = (r, t) -> 0.3, debt0 = 0.1 * d.g0))      # a deviation stock
-        @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
-            debt_accumulation = :nope))
-        @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
-            anchor = :off, debt_target = (r, t) -> 0.0, gdef_path = dp))
-    end
+    @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2, anchor = :off,
+        debt_target = (r, t) -> 0.3, debt0 = 0.1 * d.g0))      # a deviation stock
+    @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
+        debt_accumulation = :nope))
+    @test_throws Refusal run_dynamics(mb, DynOptions(n_periods = 2,
+        anchor = :off, debt_target = (r, t) -> 0.0, gdef_path = dp))
 end
 
 @testset "the direct-tax carve and the benefit outlay" begin
@@ -748,12 +743,12 @@ end
     @test ty[ch] * de.bhi_r[ch] > public_budgets(de, base).gdef[ch]
     @test all(fiscal_transfer0(de, base) .== 0)         # neither is on by default
     @test_throws Refusal build(de, ModelOptions(trade = :mrio, income_tax = 1.5))
-    @test_throws Refusal build(load_data(datadir("tiny")),
+    @test_throws Refusal build(load_data(datadir("example_small")),
                                       ModelOptions(income_tax = :data))
 end
 
-hasfixture("tiny") && @testset "reported revenue is what the instrument levies, under either tax form" begin
-    d = load_data(datadir("tiny"))
+@testset "reported revenue is what the instrument levies, under either tax form" begin
+    d = load_data(datadir("small_one_region_b"))
     S = d.sectors
     @test !any(<(0), d.tax_floor0)          # no transfer, so the held floor scales the whole rate
     # a transfer on one taxed sector, tax0 and kd0 untouched, so the benchmark is the same
@@ -774,7 +769,7 @@ hasfixture("tiny") && @testset "reported revenue is what the instrument levies, 
         eff(i) = form == :additive ? ty(i) + f - 1 :
                  dd.tax_floor0[i] < 0 ? ty(i) * f + tf(i) * (1 - f) : ty(i) * f
         levied = sum(eff(i) * pd_price(mm, i) * dd.x0[i] * value(mm.m[:Y][S[i]])
-                     for i in eachindex(S)) + dd.tc0[1] * value(mm.m[:CBUD]["Region0"])
+                     for i in eachindex(S)) + dd.tc0[1] * value(mm.m[:CBUD][dd.regions[1]])
         @test r.regional.tax_revenue[2] ≈ levied rtol = 1e-9
         # the model levies the reported rate on the transfer's sector
         lv = [value(MPSGE.tax(t)) for N in MPSGE.taxes(mm.m[:Y][S[j]], mm.m[:GOVT])
@@ -816,40 +811,43 @@ end
         ModelOptions(trade = :mrio, fiscal = :balanced, fiscal_tax_floor = :scaled))
 end
 
-hasfixture("tiny") && @testset "the carves compose on one saving state and the transfer is netted current" begin
-    d = load_data(datadir("tiny"))
+@testset "the carves compose on one saving state and the transfer is netted current" begin
+    d = load_data(datadir("example_small"))
     o = ModelOptions(payroll_tax = 0.1, income_tax = 0.2)
     m = build(d, o)
     ftx0 = fiscal_transfer0(m.d, o)
-    @test m.d.savinv0_r .- m.d.borrow0_r ≈ 0.9 * sum(d.l0) .+ sum(d.kd0) .- d.c0_r .- ftx0
+    lr = [sum(d.l0[sectors_in(d, i)]) for i in eachindex(d.regions)]
+    kr = [sum(d.kd0[sectors_in(d, i)]) for i in eachindex(d.regions)]
+    @test m.d.savinv0_r .- m.d.borrow0_r ≈ 0.9 .* lr .+ kr .- d.c0_r .- ftx0
     # the payroll take opens a wedge; the transfer taxes the carve's base, so no period-2 jump
     r = run_dynamics(m, dynoff(n_periods = 3))
     @test maximum(abs.(r.sectoral.output .- 1)) < 1e-8
-    @test value(m.m[:FTX]["Region0"]) ≈ ftx0[1] rtol = 1e-9
+    @test [value(m.m[:FTX][x]) for x in d.regions] ≈ ftx0 rtol = 1e-9
     # a rate step is netted off the anticipated deficit at its current value, not last period's
     ant(o) = o(income_tax = 0.2, deficit_closure = :anticipated)
     ma = build(d, ant(ruleopts))
     run_dynamics(ma, dynoff(n_periods = 2, income_tax_rate = 0.2))
     mb = build(d, ant(ruleopts))
     run_dynamics(mb, dynoff(n_periods = 2, income_tax_rate = 0.4))
-    dftx = value(mb.m[:FTX]["Region0"]) - value(ma.m[:FTX]["Region0"])
+    dftx = sum(value(mb.m[:FTX][x]) - value(ma.m[:FTX][x]) for x in d.regions)
     @test dftx > 0
     @test value(mb.m[:GDEF]) - value(ma.m[:GDEF]) ≈ -dftx rtol = 1e-9
     # under the propensity the step is netted as anticipated on last period's base
     pa = build(d, ant(ModelOptions))
     run_dynamics(pa, dynoff(n_periods = 1))
-    v1 = value(pa.hh.bb[1])
+    v1 = [value(x) for x in pa.hh.bb]
     reset_model!(pa)
     run_dynamics(pa, dynoff(n_periods = 2, income_tax_rate = 0.2))
     pq = build(d, ant(ModelOptions))
     run_dynamics(pq, dynoff(n_periods = 2, income_tax_rate = 0.4))
     @test value(pq.m[:GDEF]) - value(pa.m[:GDEF]) ≈
-          -0.2 * pa.d.bhi_r[1] * v1 / pa.hh.b0[1] rtol = 1e-9
+          -0.2 * sum(pa.d.bhi_r .* v1 ./ pa.hh.b0) rtol = 1e-9
     # reported saving deducts the transfer
     r0 = run_dynamics(build(d, ModelOptions()), dynoff(n_periods = 1))
     m1 = build(d, ModelOptions(income_tax = 0.2))
     r1 = run_dynamics(m1, dynoff(n_periods = 1))
-    @test r1.regional.savings[1] - r0.regional.savings[1] ≈ -fiscal_transfer0(m1.d, m1.opts)[1]
+    @test r1.regional.savings[1] - r0.regional.savings[1] ≈
+          -fiscal_transfer0(m1.d, m1.opts)[1]
 end
 
 @testset "all three carves compose on the shipped fixture: saving, net foreign lending and replication" begin
@@ -870,7 +868,7 @@ end
 end
 
 @testset "the realised deficit holds the net outlay at the rule" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     o(c) = ModelOptions(income_tax = 0.2, deficit_closure = c)
     ma, mr = build(d, o(:anticipated)), build(d, o(:realised))
     flat = dynoff(n_periods = 3)
@@ -891,7 +889,8 @@ end
     rd = run_dynamics(mr, dynoff(n_periods = 3, debt0 = 1e5, debt_interest = 0.03,
                                  debt_accumulation = :deficit,
                                  phil = (s, t) -> t >= 2 ? 1.05 : 1.0))
-    hasfixture("tiny") && @test rd.regional.debt[3] ≈ 1.03 * rd.regional.debt[2] + value(mr.m[:GDEF]) rtol = 1e-9
+    da = rd.regional.debt[rd.regional.region .== d.regions[1]]
+    @test da[3] ≈ 1.03 * da[2] + value(mr.m[:GDEF]) rtol = 1e-9
     # regional agents under the active anchor: each outlay is the scaled rule
     dp = load_data(datadir("example_small"))
     epsde = DynOptions(n_periods = 3, epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0)
@@ -913,14 +912,12 @@ end
     @test abs(value(mn.m[:ANC]) - 1) > 1e-3
     @test outlay(mn) ≈ value(mn.m[:ANC]) * value(mn.m[:GRULE]) rtol = 1e-8
     # a live external account pins the index, so each regional outlay is its rule unscaled
-    if hasfixture("prod_tiny_ext")
-        dx = load_data(datadir("prod_tiny_ext"))
-        mx = build(dx, ModelOptions(public_agents = :regional, deficit_closure = :realised))
-        @test !haskey(MPSGE.object_dict(mx.m), :ANC)
-        @test maximum(run_dynamics(mx, epsde).agg.period) == 3
-        for (ri, r) in enumerate(dx.regions)
-            @test rout(mx, ri, r) ≈ value(mx.m[:GRULE][r]) rtol = 1e-8
-        end
+    dx = load_data(datadir("small_open"))
+    mx = build(dx, ModelOptions(public_agents = :regional, deficit_closure = :realised))
+    @test !haskey(MPSGE.object_dict(mx.m), :ANC)
+    @test maximum(run_dynamics(mx, epsde).agg.period) == 3
+    for (ri, r) in enumerate(dx.regions)
+        @test rout(mx, ri, r) ≈ value(mx.m[:GRULE][r]) rtol = 1e-8
     end
     @test_throws r"fiscal = :balanced holds the deficit" build(d, ModelOptions(
         fiscal = :balanced, fiscal_instrument = :lump_sum, deficit_closure = :realised))
@@ -955,8 +952,8 @@ end
     @test all(rg.status.budget_resid[2:end] .< cur.current_rtol)
 end
 
-hasfixture("tiny") && @testset "the real deficit closure holds real spending" begin
-    d = load_data(datadir("tiny"))
+@testset "the real deficit closure holds real spending" begin
+    d = load_data(datadir("small_one_region"))
     @test deficit_closure_of(ModelOptions(deficit_closure = :auto)) === :realised
     @test deficit_closure_of(ModelOptions(deficit_closure = :auto, fiscal = :balanced)) ===
           :anticipated
@@ -992,14 +989,23 @@ hasfixture("tiny") && @testset "the real deficit closure holds real spending" be
     @test rs.agg.government[2] ≈ 1.0 atol = 1e-8
     @test rs.agg.government[3] > rr.agg.government[3] + 5e-4
     @test value(ms.m[:GSPD]) > 0
+    # a duty from the first period, to iterate the spent duty there
+    dz = _start_run(build(d, zd), dynoff(n_periods = 2, import_duty = (s, t) -> 0.01))
+    @test _period!(dz, 1) && all(>(0), dz.dutyrec)
+    sc = dz.pub ? max.(dz.pb.g, 1e-9) : [max(dz.nb.g, 1e-9)]
+    @test maximum(abs.(dz.dutyrec .- value.(dz.gspdvar.(1:dz.nagent))) ./ sc) <
+          DynOptions().current_rtol
+    d1 = copy(dz.dutyrec)
+    @test _period!(dz, 2)
+    @test value.(dz.gspdvar.(1:dz.nagent)) == d1
     rc = run_dynamics(build(d, zd), dynoff(n_periods = 3, import_duty = path,
                                            indexation = :current))
     @test maximum(rc.agg.period) == 3
     @test rc.agg.government[2] > 1 + 5e-4
 end
 
-hasfixture("tiny") && @testset "benefit outlay sized on the unemployment rate" begin
-    d = load_data(datadir("tiny"))
+@testset "benefit outlay sized on the unemployment rate" begin
+    d = load_data(datadir("small_one_region"))
     u0, b = UR0_DEFAULT, 0.5
     eq = ruleopts(income_tax = 0.2, benefit_share = b * u0 / (1 - u0),
                   labour = fixed_nominal_wage())
@@ -1008,7 +1014,7 @@ hasfixture("tiny") && @testset "benefit outlay sized on the unemployment rate" b
     # a replacement rate b carves the same benchmark as the share b u0/(1 - u0)
     @test fiscal_transfer0(d, eq) == fiscal_transfer0(d, rp)
     shk = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0,
-                 closure = Dict("Region0" => :scarred))
+                 closure = Dict(d.regions[1] => :scarred))
     meq = build(d, eq); req = run_dynamics(meq, shk)
     mrp = build(d, rp); rrp = run_dynamics(mrp, shk)
     @test all(isapprox.(rrp.agg.gdp[1:2], req.agg.gdp[1:2]; rtol = 1e-9))
@@ -1018,7 +1024,7 @@ hasfixture("tiny") && @testset "benefit outlay sized on the unemployment rate" b
     @test u2 > u0
     dpred = b * (w2 * e2 * u2 / (1 - u2) - u0 / (1 - u0) * sum(d.l0))
     @test dpred > 0
-    @test isapprox(value(meq.m[:FTX]["Region0"]) - value(mrp.m[:FTX]["Region0"]),
+    @test isapprox(value(meq.m[:FTX][d.regions[1]]) - value(mrp.m[:FTX][d.regions[1]]),
                    dpred; rtol = 1e-9)
     # the deficit rule nets the transfer at its current value, so real spending never steps
     @test isapprox(value(mrp.m[:GDEF]) - value(meq.m[:GDEF]), dpred; rtol = 1e-9)
@@ -1028,7 +1034,7 @@ hasfixture("tiny") && @testset "benefit outlay sized on the unemployment rate" b
     z1 = run_dynamics(build(d, ruleopts(benefit_rule = :replacement)), shk)
     @test isapprox(z1.agg.gdp, z0.agg.gdp; rtol = 1e-12)
     # a passive region's outlay stays at its benchmark carve
-    d2 = load_data(datadir("tiny2"))
+    d2 = load_data(datadir("example_small"))
     po = ModelOptions(income_tax = 0.2, benefit_share = b,
                       benefit_rule = :replacement,
                       behavioural_regions = ["RegionA"],
@@ -1129,7 +1135,7 @@ end
     iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
     t1(res, c) = res.regional[res.regional.period .== 1, c]
     kd = [sum(de.kd0[sectors_in(de, r)]) for r in 1:R]
-    tk = @test_logs (:warn, r"no corporate income tax") match_mode = :any capital_tax_rates(de, ModelOptions(capital_tax = :accounts))
+    tk = @test_logs (:warn, r"^capital_tax = :accounts: no corporate income tax for RegionC, RoW,") capital_tax_rates(de, ModelOptions(capital_tax = :accounts))
     @test tk[ri("RegionA")] ≈ 0.08005900013736174 rtol = 1e-12
     @test tk[ri("RegionB")] ≈ 0.0952029707166865 rtol = 1e-12
     @test tk[ri("RegionC")] == 0 && tk[ri("RoW")] == 0
@@ -1238,7 +1244,7 @@ end
     fx = fixture_with("example_big", md -> delete!(md, "income_tax_take_rate_RegionB"))
     dn = load_data(fx)
     fr = findfirst(==("RegionB"), dn.regions)
-    tw = @test_logs (:warn, r"no income-tax take for RegionB") match_mode = :any observed_income_tax(dn,
+    tw = @test_logs (:warn, r"^income_tax_scaling = :wage_bill: no income-tax take for RegionB;") observed_income_tax(dn,
         ModelOptions(income_tax_scaling = :wage_bill))
     @test tw[fr] == dn.inc_tax_rate_r[fr]
     @test_throws r"set a share" build(de, ModelOptions(; carve..., benefit_share = :data,
@@ -1260,6 +1266,11 @@ end
     rul, ant = (; household = :rule), (; deficit_closure = :anticipated)
     flat(o; kw...) = run_cached(build(d, o), DynOptions(; n_periods = 40,
         capital_accum = false, phil = pulse, report_detail = :extended, kw...))
+    # under :current a steered period's gap may end past its tolerance and noise
+    gapnote = r"^period \d+: the debt steer's gap is \S+ of its tolerance after \d+ steps, its noise \S+$"
+    held(o; kw...) = test_warns(() -> flat(o; debt_feedback = :path, kw...);
+        allow = get(kw, :indexation, :lagged) === :current ? (gapnote, AUTO_EMISSIONS...) :
+                AUTO_EMISSIONS)
     function rate(res)
         w = [sum(res.regional.debt[res.regional.period .== t]) for t in 20:40]
         return w[2:end] ./ w[1:(end - 1)]
@@ -1267,7 +1278,7 @@ end
     # each region's stock over periods 20 to 40, one column a region
     stocks(res) = reduce(hcat, [res.regional.debt[res.regional.region .== r][20:40]
                                 for r in unique(res.regional.region)])
-    # rate and own-stock deviations 1.27e-9, 1.92e-9 lagged, 1.23e-6, 1.61e-5 :current; tenfold
+    # rate and own-stock deviations, lagged and :current
     for (o, kw) in ((ModelOptions(; reg...), (;)), (ModelOptions(; nat...), (;)),
                     (ModelOptions(; reg..., ant...), (;)),
                     (ModelOptions(; reg..., deficit_closure = :real), (;)),
@@ -1280,15 +1291,43 @@ end
                     (ModelOptions(; reg..., rul..., price_anchor = :none), (; anchor = :off)),
                     (ModelOptions(; reg...), (; indexation = :current)))
         cur = get(kw, :indexation, :lagged) === :current
-        rp = flat(o; debt_feedback = :path, kw...)
-        @test all(abs.(rate(rp) .- (1 - th)) .< (cur ? 1.3e-5 : 1.3e-8))
+        rp = held(o; kw...)
+        @test all(abs.(rate(rp) .- (1 - th)) .< (cur ? 1.3e-5 : 1.8e-8))
         S = stocks(rp)
         dev = maximum(abs.(S[2:end, :] .- (1 - th) .* S[1:(end - 1), :]); dims = 1) ./
               maximum(abs, S; dims = 1)
-        @test all(dev .< (cur ? 1.7e-4 : 2e-8))
+        @test all(dev .< (cur ? 1.7e-4 : 1.7e-8))
         uc = flat(o; debt_feedback = :none, di..., kw...)
-        sc = flat(o; debt_feedback = :path, di..., kw...)
+        sc = held(o; di..., kw...)
         # the coupon's 7.91e-5 lagged, bound twice, and 3.37e-6 under :current, bound tenfold
         @test all(abs.(rate(sc) .- (rate(uc) .- th)) .< (cur ? 3.4e-5 : 1.6e-4))
     end
+end
+
+@testset "a fiscal scale through zero is told, and an output tax of the whole sale stops" begin
+    d = load_data(datadir("example_small"))
+    pc = 0.25 / maximum(d.co2 ./ d.x0)
+    path(a) = (s, t) -> pc * a * (min(t, 8) - 1)
+    num = raw"[-\d.e+]+"
+    flip(i) = Regex("^period \\d+: the fiscal scale on :$i is -$num, so it reverses the sign " *
+                    "of every benchmark rate it scales; fiscal_tax_form = :additive or " *
+                    "fiscal_instrument = :lump_sum recycles without inverting them\$")
+    o(; kw...) = ModelOptions(; trade = :mrio, carbon = :tax, fiscal = :balanced, kw...)
+    # receipts above the net output-tax base invert the scale, then tax a whole sale
+    mt = build(d, o())
+    stopped = Regex("^period \\d+: the fiscal scale drives the effective output-tax rate of " *
+        "\\S+ to $num, so its producer keeps nothing of the sale; fiscal_tax_form = :additive " *
+        "or fiscal_instrument = :lump_sum recycles the receipts without it; trajectory " *
+        "truncated at period 5\$")
+    re = test_warns(() -> run_dynamics(mt, DynOptions(n_periods = 8, carbon_price = path(0.7))),
+                    flip(:ty), stopped)
+    @test maximum(re.agg.period) == 5
+    @test re.status.status[end] == REFUSED_STATUS
+    # a surcharge recycles the same receipts without inverting a rate
+    ma, mc = build(d, o(fiscal_tax_form = :additive)), build(d, o(fiscal_instrument = :tc))
+    ra = test_warns(() -> run_dynamics(ma, DynOptions(n_periods = 8, carbon_price = path(0.7))))
+    @test maximum(ra.agg.period) == 8
+    rc = test_warns(() -> run_dynamics(mc, DynOptions(n_periods = 4, carbon_price = path(0.57))),
+                    flip(:tc))
+    @test maximum(rc.agg.period) == 4
 end

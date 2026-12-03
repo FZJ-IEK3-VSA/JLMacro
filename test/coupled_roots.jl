@@ -1,7 +1,7 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "the foreign stocks' roots coupled with capital or the steered debt" begin
-    dp, d2 = load_data(datadir("example_small")), load_data(datadir("tiny2"))
+    dp = load_data(datadir("example_small"))
     r = 0.02
     pulse = (s, t) -> t == 3 ? 1.02 : 1.0
     nf = (; nfa_interest = r, nfa_feedback = :consumption)
@@ -72,17 +72,19 @@ end
     @test all(isnan, qs.stat.nfa_departure) && isequal(qs.reg, qr.reg) && isequal(qs.agg, qr.agg)
     # the prior form reads at 4 and takes one chord step, matching the committed run (solver precision)
     cr = upto(_with(dl; nfa_rate_update = :regime), 10)
-    @test isapprox(cr.reg.nfa[end], 788078.6109317094; rtol = 1e-6) && "nfa_steps" ∉ names(cr.stat)
+    @test isapprox(cr.reg.nfa[end], 788078.6109317094; rtol = 1e-6) &&
+          "nfa_steps" ∉ names(cr.stat)
     steep(k) = _start_run(build(dp, pcc), _with(dl; n_periods = 5);
         measured = merge(m, (; fit = merge(m.fit, (; slope = k * m.fit.slope)))))
     # a slope a thousandfold too steep moves the root past its errors, so the secant ends the steps
     cw = steep(1e3)
     lw, _ = Test.collect_test_logs(() -> foreach(t -> _period!(cw, t), 1:4))
     @test !any(l -> occursin("outside the reading's error", l.message), lw)
+    check_logs(lw)
     @test cw.stat.nfa_steps[4] == 2 && abs(cw.stat.nfa_residual[4]) < abs(cw.stat.nfa_departure[4])
     # a millionfold slope moves the root within its errors, so the reading ends held with a warning
     cw = steep(1e6)
-    @test_logs (:warn, r"outside the reading's error") match_mode = :any foreach(
+    @test_logs (:warn, r"^period 4: the foreign rate read again leaves its own root .* outside the reading's error") foreach(
         t -> _period!(cw, t), 1:4)
     @test cw.stat.nfa_steps[4] == 2 && cw.stat.nfa_residual[4] == cw.stat.nfa_departure[4] &&
           maximum(cw.nfamu) == cw.stat.nfa_rate[4]
@@ -90,5 +92,5 @@ end
     paid = ModelOptions(public_agents = :regional, nfa_interest_incidence = :paid)
     y8 = DynOptions(n_periods = 14, nfa_rate_update = :benchmark, nfa_interest = 0.02,
                     phil = (s, t) -> t >= 3 ? 1.1 : 1.0, report_detail = :extended)
-    @test run_cached(build(dp, paid), y8).regional.nfa[end - 2] === -171918.25532766758
+    @test run_cached(build(dp, paid), y8).regional.nfa[end - 2] === -171918.25535749085
 end

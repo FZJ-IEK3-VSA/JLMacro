@@ -1,7 +1,7 @@
 @isdefined(datadir) || include(joinpath(@__DIR__, "setup.jl"))
 
 @testset "baseline stationary + accounting ($name)" for (name, opts) in
-        (("tiny", ModelOptions()), ("tiny2", ModelOptions(skills = true)))
+        (("small_one_region", ModelOptions()), ("small_borrower", ModelOptions(skills = true)))
     d = load_data(datadir(name))
     res = run_dynamics(build(d, opts), dynoff(n_periods = 3))
     @test nrow(res.agg) == 3
@@ -14,7 +14,7 @@
 end
 
 @testset "consumption shock lowers GDP" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     res = run_dynamics(build(d, ruleopts()), cons_shock(d))
     @test all(isapprox.(res.sectoral.output[1:length(d.sectors)], 1.0; atol = 1e-6))
     @test res.agg.gdp[3] < 1.0
@@ -60,20 +60,21 @@ end
     @test all(isapprox.(pr.agg.government, 1.0; atol = 1e-4))
     @test wp(pr, 4) ≈ wp(pr, 3) rtol = 1e-4
     # with an external anchor both indexations share a steady state
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("small_one_region"))
     mmt = build(dt, ModelOptions())
     tc = run_dynamics(mmt, dynoff(n_periods = 8, phil = perm, indexation = :current))
     reset_model!(mmt)
     tl = run_dynamics(mmt, dynoff(n_periods = 8, phil = perm))
     for c in (:gdp, :consumption, :wage)
-        hasfixture("tiny") && @test tc.regional[tc.regional.period .== 8, c][1] ≈
+        @test tc.regional[tc.regional.period .== 8, c][1] ≈
               tl.regional[tl.regional.period .== 8, c][1] rtol = 1e-3
     end
     @test tc.agg.government[8] ≈ 1.0 atol = 1e-6
     # the coupon in the rule deflates at the period's own price, not the lagged one
     D0 = 2 * dt.bhi_r[1]
+    # unsteered
     dyc = dynoff(n_periods = 2, indexation = :current, current_rtol = 1e-10,
-                 debt0 = D0, debt_interest = 0.05, phil = perm)
+                 debt0 = D0, debt_interest = 0.05, debt_feedback = :none, phil = perm)
     mrt = build(dt, ruleopts())
     rc = run_dynamics(mrt, dyc)
     r1 = dt.regions[1]
@@ -82,7 +83,7 @@ end
     @test rc.status.budget_resid[2] < 1e-8
     rule(x) = first(muellbauer(dt, dyc, r1, 2, sum(dt.cons0[:, 1]), dt.bhi_r[1]; interest = x))
     cobs = value(mrt.m[:CBUD][r1]) / (gross_up(dt)[1] * p2)
-    hasfixture("tiny") && @test cobs ≈ rule(0.05 * D0 / p2) rtol = 1e-8
+    @test cobs ≈ rule(0.05 * D0 / p2) rtol = 1e-8
     @test abs(cobs / rule(0.05 * D0) - 1) > 1e-5
     # in the signal, likewise
     mrs = build(dt, ruleopts())
@@ -90,7 +91,7 @@ end
     ps = consumer_price(mrs, r1)
     sig(x) = first(muellbauer(dt, dyc, r1, 2, sum(dt.cons0[:, 1]), dt.bhi_r[1]; extra_spill = x))
     csig = value(mrs.m[:CBUD][r1]) / (gross_up(dt)[1] * ps)
-    hasfixture("tiny") && @test csig ≈ sig(0.05 * D0 / ps) rtol = 1e-8
+    @test csig ≈ sig(0.05 * D0 / ps) rtol = 1e-8
     @test abs(csig / sig(0.05 * D0) - 1) > 1e-5
 end
 
@@ -110,20 +111,20 @@ end
 end
 
 @testset "elasticities are live resettable parameters" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     shock = dynoff(n_periods = 4, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0)
     mm = build(d, ModelOptions())
     draw(sym, v) = (reset_model!(mm); set_value!(mm.m[sym], v); run_dynamics(mm, shock))
     lo = draw(:ESUB_X, 1.5).agg.exports[2]
     hi = draw(:ESUB_X, 6.0).agg.exports[2]
-    hasfixture("tiny") && @test abs(hi - lo) > 1e3   # trade elasticity moves exports under a shock
+    @test abs(hi - lo) > 1e3   # trade elasticity moves exports under a shock
     base1 = draw(:ESUB_X, 2.0).agg.exports[2]
     base2 = draw(:ESUB_X, 2.0).agg.exports[2]
     @test base1 ≈ base2               # reset-only sampling is repeatable
 end
 
 @testset "reset_model! reproduces a fresh build" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("small_one_region"))
     dyn = cons_shock(d)
     reused = build(d, ruleopts())
     run_dynamics(reused, dynoff(n_periods = 4))     # baseline first
@@ -136,7 +137,7 @@ end
 end
 
 @testset "reset_model! reproduces a fresh build (les)" begin
-    d = load_data(datadir("tiny"), les = true)
+    d = load_data(datadir("example_small"), les = true)
     dyn = cons_shock(d)
     reused = build(d, ruleopts(les = true))
     run_dynamics(reused, dynoff(n_periods = 4))
@@ -148,7 +149,7 @@ end
 end
 
 @testset "warmstart matches cold solve" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     mk(w) = dynoff(n_periods = 4, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0,
         closure = Dict(d.regions[1] => :scarred), warmstart = w)
     cold = run_dynamics(build(d, ruleopts()), mk(false))
@@ -158,7 +159,7 @@ end
 end
 
 @testset "reset_model! restores the closure after set_labour!" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     shock = dynoff(n_periods = 4, epsilon = (r, t) -> 2 <= t <= 3 ? 0.2 : 0.0)
     mm = build(d, ModelOptions())
     base = run_dynamics(mm, shock).agg.gdp
@@ -196,8 +197,9 @@ end
     # under own-period prices the residual budget sets the level, as on the closed table
     rc = dshk(dead, :current)
     @test maximum(rc.agg.period) == 3
-    @test rc.sectoral.price ≈ dshk(ModelOptions(trade = :mrio,
-        external = fixed_foreign_savings(scope = :regional)), :current).sectoral.price rtol = 1e-8
+    rx = dshk(ModelOptions(trade = :mrio, external = fixed_foreign_savings(scope = :regional)),
+              :current)
+    @test rc.sectoral.price ≈ rx.sectoral.price rtol = 1e-8
     # without the scale the guard refuses the closed table, a dead account and a closed lever
     for o in (ModelOptions(trade = :mrio, price_anchor = :none),
               ModelOptions(price_anchor = :none),
@@ -293,22 +295,23 @@ end
     @test sl.regional.ev[2R + de] > -0.3 * dl.c0_r[de]
 
     # a pure income transfer moves EV one-for-one; the Muellbauer rule consumes only part of it
-    dt = load_data(datadir("tiny"), les = true)
+    dt = load_data(datadir("example_small"), les = true)
     mt = build(dt, ruleopts(les = true))
-    bt = run_dynamics(mt, dynoff(n_periods = 3))
+    ra(res) = res.regional[res.regional.region .== dt.regions[1], :]
+    bt = ra(run_dynamics(mt, dynoff(n_periods = 3)))
     reset_model!(mt)
     X = 0.05 * dt.bhi_r[1]
-    st = run_dynamics(mt, dynoff(n_periods = 3,
-        income_spillover = (r, t) -> t >= 2 ? X : 0.0))
-    dev = st.regional.ev[3] - bt.regional.ev[3]
-    dcon = st.regional.consumption[3] - bt.regional.consumption[3]
-    @test abs(st.regional.cpi[3] - 1) < 0.01
-    hasfixture("tiny") && @test 0 < dev < X
+    st = ra(run_dynamics(mt, dynoff(n_periods = 3,
+        income_spillover = (r, t) -> r == dt.regions[1] && t >= 2 ? X : 0.0)))
+    dev = st.ev[3] - bt.ev[3]
+    dcon = st.consumption[3] - bt.consumption[3]
+    @test abs(st.cpi[3] - 1) < 0.01
+    @test 0 < dev < X
     @test dev ≈ dcon rtol = 1e-3
 end
 
 @testset "intermediate productivity, spillover, residual, depreciation, capital pool" begin
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("example_small"))
     m2 = build(dt, ModelOptions())
     b2 = run_dynamics(m2, dynoff(n_periods = 3))
     reset_model!(m2)
@@ -342,7 +345,7 @@ end
     r5 = run_dynamics(m5, dynoff(n_periods = 3, capital_accum = true,
         depreciation = :data, epsilon = (r, t) -> t == 2 ? 0.05 : 0.0))
     @test all(isapprox.(r5.sectoral.output[1:length(de.sectors)], 1.0; atol = 1e-6))
-    hasfixture("tiny") && @test_throws Refusal run_dynamics(build(dt, ModelOptions()),
+    @test_throws Refusal run_dynamics(build(load_data(datadir("small_one_region")), ModelOptions()),
         dynoff(n_periods = 2, capital_accum = true, depreciation = :data))
 
     m6 = build(dp, ModelOptions(trade = :mrio, capital_market = :national))
@@ -358,7 +361,7 @@ end
 end
 
 @testset "sector labour paths, runtime caps, wealth, world prices, cell productivity" begin
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("small_one_region"))
     n = length(dt.sectors)
     s1 = dt.sectors[1]
     m1 = build(dt, ModelOptions(labour_mobility = :cet))
@@ -389,12 +392,12 @@ end
     reset_model!(m3)
     r4 = run_dynamics(m3, dynoff(n_periods = 2,
         pwm = (s, t) -> (s == s1 && t == 2) ? 1.2 : 1.0))
-    hasfixture("tiny") && @test r4.sectoral.output[n + 1] < 0.9999   # dearer imported inputs
-    hasfixture("tiny") && @test r4.sectoral.price[n + 1] > 1.0001
+    @test r4.sectoral.output[n + 1] < 0.9999   # dearer imported inputs
+    @test r4.sectoral.price[n + 1] > 1.0001
     reset_model!(m3)
     x4 = run_dynamics(m3, dynoff(n_periods = 2,
                                  export_demand = (r, t) -> t == 2 ? 1.1 : 1.0))
-    hasfixture("tiny") && @test x4.agg.exports[2] > 1.04 * x4.agg.exports[1]
+    @test x4.agg.exports[2] > 1.04 * x4.agg.exports[1]
     dp = load_data(datadir("example_small"))
     mp = build(dp, ModelOptions(trade = :mrio))
     @test_throws Refusal run_dynamics(mp, dynoff(n_periods = 2,
@@ -413,75 +416,73 @@ end
         dynoff(n_periods = 2, phic = (i, s, t) -> 1.1))
 end
 
-if hasfixture("example_small")
-    @testset "per-region gdp axes are live and selectable" begin
-        d = load_data(datadir("example_small"))
-        shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
-        dy(; kw...) = dynoff(n_periods = 2,
-            epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0; kw...)
-        reg = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
-        g(o) = (reset_model!(reg); run_dynamics(reg, o).regional.gdp)
-        base = g(dy())
-        @test !isapprox(base, g(dy(gdp_side = :expenditure)); rtol = 1e-6)
-        @test !isapprox(base, g(dy(gdp_valuation = :factor_cost)); rtol = 1e-6)
-        # the deflator reaches gdp on the income side only, since the production volume has none
-        inc = g(dy(gdp_side = :income))
-        @test !isapprox(inc, g(dy(gdp_side = :income, gdp_deflator = :cpi_index)); rtol = 1e-6)
-        @test !isapprox(inc, g(dy(gdp_side = :income, gdp_deflator = :output_price)); rtol = 1e-6)
-        @test !isapprox(base, g(dy(tax_attribution = :producing)); rtol = 1e-6)
-        @test_throws Refusal run_dynamics(reg, dy(gdp_side = :nope))
-        # :expenditure has no G_r/I_r/N_r to add up without regional public agents.
-        @test_throws Refusal run_dynamics(
-            build(d, ModelOptions(trade = :mrio)), dy(gdp_side = :expenditure))
-    end
+@testset "per-region gdp axes are live and selectable" begin
+    d = load_data(datadir("example_small"))
+    shk = dynoff(n_periods = 2, epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0)
+    dy(; kw...) = dynoff(n_periods = 2,
+        epsilon = (r, t) -> (r == "RegionA" && t == 2) ? 0.2 : 0.0; kw...)
+    reg = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
+    g(o) = (reset_model!(reg); run_dynamics(reg, o).regional.gdp)
+    base = g(dy())
+    @test !isapprox(base, g(dy(gdp_side = :expenditure)); rtol = 1e-6)
+    @test !isapprox(base, g(dy(gdp_valuation = :factor_cost)); rtol = 1e-6)
+    # the deflator reaches gdp on the income side only, since the production volume has none
+    inc = g(dy(gdp_side = :income))
+    @test !isapprox(inc, g(dy(gdp_side = :income, gdp_deflator = :cpi_index)); rtol = 1e-6)
+    @test !isapprox(inc, g(dy(gdp_side = :income, gdp_deflator = :output_price)); rtol = 1e-6)
+    @test !isapprox(base, g(dy(tax_attribution = :producing)); rtol = 1e-6)
+    @test_throws Refusal run_dynamics(reg, dy(gdp_side = :nope))
+    # :expenditure has no G_r/I_r/N_r to add up without regional public agents.
+    @test_throws Refusal run_dynamics(
+        build(d, ModelOptions(trade = :mrio)), dy(gdp_side = :expenditure))
+end
 
-    @testset "destock attribution moves the trade legs, not world product" begin
-        d = load_data(datadir("example_small"))
-        R, rof = length(d.regions), d.region_of
-        # each region's cross-origin releases, less what others release of its own goods
-        wedge = zeros(R)
-        for i in eachindex(d.sectors), r in 1:R
-            rof[i] == r && continue
-            dv = -(min(d.gov_r[i, r], 0.0) + min(d.inv_r[i, r], 0.0) +
-                   min(d.invnt_r[i, r], 0.0))
-            wedge[r] += dv; wedge[rof[i]] -= dv
-        end
-        @test maximum(abs.(wedge)) > 1.0            # the fixture exercises the fork
-        reg = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
-        f(; kw...) = (reset_model!(reg);
-                      run_dynamics(reg, dynoff(n_periods = 1; kw...)).regional)
-        inc = f().gdp
-        xa = f(gdp_side = :expenditure)
-        xh = f(gdp_side = :expenditure, destock_attribution = :holder)
-        # the deflation wedge is zero at the base year, so the release is all that is left
-        @test isapprox(xh.gdp, inc; rtol = 1e-6)
-        @test isapprox(xa.gdp .- inc, -wedge; rtol = 1e-4)
-        @test isapprox(sum(xa.exports .- xa.imports), sum(xh.exports .- xh.imports);
-                       atol = 1e-6)
-        # a national activity buys the netted row, so :holder falls back on the signed split
-        nat = build(d, ModelOptions(trade = :mrio))
-        gn(att) = (reset_model!(nat);
-                   run_dynamics(nat,
-                       dynoff(n_periods = 1, destock_attribution = att)).regional.exports)
-        @test isapprox(gn(:holder), gn(:auto); rtol = 1e-9)
-        @test !isapprox(gn(:origin), gn(:auto); rtol = 1e-6)
-        @test_throws Refusal run_dynamics(reg,
-            dynoff(n_periods = 1, destock_attribution = :nope))
+@testset "destock attribution moves the trade legs, not world product" begin
+    d = load_data(datadir("example_small"))
+    R, rof = length(d.regions), d.region_of
+    # each region's cross-origin releases, less what others release of its own goods
+    wedge = zeros(R)
+    for i in eachindex(d.sectors), r in 1:R
+        rof[i] == r && continue
+        dv = -(min(d.gov_r[i, r], 0.0) + min(d.inv_r[i, r], 0.0) +
+               min(d.invnt_r[i, r], 0.0))
+        wedge[r] += dv; wedge[rof[i]] -= dv
     end
+    @test maximum(abs.(wedge)) > 1.0            # the fixture exercises the fork
+    reg = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
+    f(; kw...) = (reset_model!(reg);
+                  run_dynamics(reg, dynoff(n_periods = 1; kw...)).regional)
+    inc = f().gdp
+    xa = f(gdp_side = :expenditure)
+    xh = f(gdp_side = :expenditure, destock_attribution = :holder)
+    # the deflation wedge is zero at the base year, so the release is all that is left
+    @test isapprox(xh.gdp, inc; rtol = 1e-6)
+    @test isapprox(xa.gdp .- inc, -wedge; rtol = 1e-4)
+    @test isapprox(sum(xa.exports .- xa.imports), sum(xh.exports .- xh.imports);
+                   atol = 1e-6)
+    # a national activity buys the netted row, so :holder falls back on the signed split
+    nat = build(d, ModelOptions(trade = :mrio))
+    gn(att) = (reset_model!(nat);
+               run_dynamics(nat,
+                   dynoff(n_periods = 1, destock_attribution = att)).regional.exports)
+    @test isapprox(gn(:holder), gn(:auto); rtol = 1e-9)
+    @test !isapprox(gn(:origin), gn(:auto); rtol = 1e-6)
+    @test_throws Refusal run_dynamics(reg,
+        dynoff(n_periods = 1, destock_attribution = :nope))
+end
 
-    @testset "the regional signal survives what the world average hides" begin
-        d = load_data(datadir("example_small"))
-        shk = dynoff(n_periods = 2, phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0)
-        res = run_dynamics(build(d, ModelOptions(trade = :mrio,
-            public_agents = :regional)), shk)
-        de = res.regional[res.regional.region .== "RegionA", :gdp]
-        world = res.agg.gdp
-        @test abs(de[2] / de[1] - 1) > 5 * abs(world[2] / world[1] - 1)
-    end
+@testset "the regional signal survives what the world average hides" begin
+    d = load_data(datadir("example_small"))
+    shk = dynoff(n_periods = 2, phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0)
+    res = run_dynamics(build(d, ModelOptions(trade = :mrio,
+        public_agents = :regional)), shk)
+    de = res.regional[res.regional.region .== "RegionA", :gdp]
+    world = res.agg.gdp
+    @test abs(de[2] / de[1] - 1) > 5 * abs(world[2] / world[1] - 1)
 end
 
 @testset "the household closure is validated" begin
-    d = load_data(datadir("tiny"))
+    d = load_data(datadir("example_small"))
     mm = build(d, ruleopts())
     @test_throws Refusal run_dynamics(mm,
         dynoff(n_periods = 1, closure = Dict(d.regions[1] => :nonsense)))
@@ -716,7 +717,7 @@ end
     rel = 0.3 * sum(df.inv_RegionA[dei])
     df.gov_RegionA[ic] += df.inv_RegionA[ic] + rel
     df.inv_RegionA[ic] = -rel
-    fx = joinpath(mktempdir(), "prod_tiny_rel.arrow")
+    fx = joinpath(mktempdir(), "example_small_rel.arrow")
     Arrow.write(fx, df; metadata = Arrow.getmetadata(tb))
     dr = load_data(fx)
     @test maximum(abs.(dr.x0 .- d.x0) ./ d.x0) < 1e-10
@@ -833,7 +834,8 @@ end
             nb = national_budgets(d)
             @test maximum(ksc) - minimum(ksc) <= 1e-10
             om = net ./ sum(net)
-            @test abs(value(M[:IA]) - (nb.di + (nb.i - nb.di) * sum(om .* ksc)) / nb.i) <= 1e-8
+            @test abs(value(M[:IA]) - (nb.di + (nb.i - nb.di) * sum(om .* ksc)) / nb.i) <=
+                  1e-8
         elseif ri === :steady_state
             for (k, r) in enumerate(d.regions)
                 @test abs(value(M[:IA][r]) - (net[k] * ksc[k] + pb.di[k]) / pb.i[k]) <= 1e-8
@@ -918,7 +920,8 @@ end
         st = (value(M[:PK][r]) / value(M[:PINV][r]))^acc.inv_return_elast
         @test value(M[:IXL][r]) ≈ (1 - lam) * xl + lam * st rtol = 1e-6
         @test abs(value(M[:IA][r]) -
-                  (net[ri] * value(M[:KSC][r]) * value(M[:IXL][r]) + pb.di[ri]) / pb.i[ri]) <= 1e-8
+                  (net[ri] * value(M[:KSC][r]) * value(M[:IXL][r]) + pb.di[ri]) / pb.i[ri]) <=
+                  1e-8
     end
     gapl(t) = abs(k(sl, t) - k(fr, 4))
     @test maximum(gapl, TL-4:TL) <= 0.05 * gapl(2)
@@ -944,8 +947,8 @@ end
     @test chk(capital_base = :investment_ratio, capital_growth = :none) === nothing
 end
 
-hasfixture("prod_tiny_ext") && @testset "a demand shift leaves prices at a held return under fixed nominal wages" begin
-    d = load_data(datadir("prod_tiny_ext"))
+@testset "a demand shift leaves prices at a held return under fixed nominal wages" begin
+    d = load_data(datadir("small_open"))
     dy = dynoff(n_periods = 3, report_detail = :extended,
                 epsilon = (r, t) -> r == d.regions[1] && t >= 2 ? 0.05 : 0.0)
     held(lc) = run_dynamics(build(d, ModelOptions(capital_supply = :return, labour = lc)), dy)
@@ -1034,7 +1037,9 @@ end
     dy1 = dynoff(n_periods = 1, report_detail = :extended)
     rc = run_dynamics(mc, dy1)
     @test maximum(abs.(rc.sectoral.output .- 1)) < 1e-8
-    for r in ("RegionB", "RegionA"); @test value(mc.m[:CTX][r]) ≈ f.tax_src[ri(r)] rtol = 1e-8; end
+    for r in ("RegionB", "RegionA")
+        @test value(mc.m[:CTX][r]) ≈ f.tax_src[ri(r)] rtol = 1e-8
+    end
     @test "RegionC" ∉ axes(mc.m[:CTX])[1]
     rb = run_dynamics(build(d, oo), dy1)
     t1(res, c) = res.regional[res.regional.period .== 1, c]
@@ -1083,7 +1088,9 @@ end
     rd = run_dynamics(md, dy1)
     rdb = run_dynamics(build(d, ModelOptions(; base...)), dy1)
     @test maximum(abs.(rd.sectoral.output .- 1)) < 1e-8
-    for r in ("RegionB", "RegionA"); @test value(md.m[:CTX][r]) ≈ f.tax_src[ri(r)] rtol = 1e-8; end
+    for r in ("RegionB", "RegionA")
+        @test value(md.m[:CTX][r]) ≈ f.tax_src[ri(r)] rtol = 1e-8
+    end
     @test isapprox(t1(rd, :tax_revenue) .- t1(rdb, :tax_revenue), f.tax_src; rtol = 1e-6)
     @test isapprox(t1(rd, :deficit) .- t1(rdb, :deficit), -f.tax_src; rtol = 1e-6)
     mdo = build(d, ModelOptions(; base..., corporate_account = :accounts, capital_ownership = W,
@@ -1289,157 +1296,158 @@ end
     @test_throws Refusal go(consumption_expect_weight = 1.5)
 end
 
-if hasfixture("example_small")
-    # world product from the buyers' side: taxed final purchases, exports, releases, imports
-    function buyer_product(mm)
-        d, M, S, Rg = mm.d, mm.m, mm.d.sectors, mm.d.regions
-        n, R = length(S), length(Rg)
-        cfg = resolved(d, mm.opts)
-        fac = [sum(cd_in(M[:AC][id], c) for c in (_pdv(mm, i, mm.arm_r[id]) for i in 1:n)
-                   if c !== nothing) / cd_out(M[:AC][id], M[:PCARM][id])
-               for id in eachindex(mm.arm_r)]
-        goods(a, rb) = sum(cd_in(a, c) for c in (_pdv(mm, i, rb) for i in 1:n)
-                           if c !== nothing) +
-                       sum(cd_in(a, M[:PCARM][id]) * fac[id]
-                           for id in eachindex(mm.arm_r) if mm.arm_r[id] == rb; init = 0.0)
-        fx(a) = cfg.keep_external ? cd_in(a, M[:PFX]) : 0.0
-        acts = mm.opts.les ? [(M[:HT][k], r, d.tc0[r]) for ((_, r), k) in mm.ht] :
-                             [(M[:CA][Rg[r]], r, d.tc0[r]) for r in 1:R]
-        if cfg.pub
-            pb = public_budgets(d, mm.opts)
-            for r in 1:R
-                push!(acts, (M[:GA][Rg[r]], r, d.tg0[r]), (M[:IA][Rg[r]], r, d.ti0[r]))
-                pb.n[r] > 0 && push!(acts, (M[:NVA][Rg[r]], r, 0.0))
-            end
-            rel = sum(sum(max.(-v, 0.0)) for v in (d.gov_r, d.inv_r, d.invnt_r))
-        else
-            nb = national_budgets(d)
-            tg = sum(public_take(d.tg0, d.gov_r, d.m_g0)) / nb.g
-            ti = sum(public_take(d.ti0, d.inv_r, d.m_i0)) / nb.i
-            push!(acts, (M[:GA], 1, tg), (M[:IA], 1, ti))
-            nb.n > 0 && push!(acts, (M[:NVA], 1, 0.0))
-            rel = sum(sum(max.(-vec(sum(v, dims = 2)), 0.0))
-                      for v in (d.gov_r, d.inv_r, d.invnt_r))
-        end
-        fin = sum((goods(a, r) + fx(a)) * value(a) / (1 - t0) for (a, r, t0) in acts)
-        mfin = sum(fx(a) * value(a) for (a, _, _) in acts)
-        miv = mi_sectors(d, mm.opts)
-        mq = cfg.keep_external ? sum(d.imp0[j] * value(M[miv[j] ? :MIA : :Y][S[j]])
-                                     for j in 1:n) : 0.0
-        mv = cfg.keep_external ? sum(import_value(mm, miv, j) for j in 1:n) : 0.0
-        x = cfg.keep_external ? sum(value(v) for v in values(row_exports(mm)); init = 0.0) :
-            0.0
-        return (q = fin + x - rel - mq - mfin, v = fin + x - rel - mv - mfin)
-    end
-    @testset "production gdp is a volume" begin
-        d = load_data(datadir("example_small"))
-        dl = load_data(datadir("example_small"), les = true)
-        eps = (r, t) -> (r == "RegionA" && t >= 2) ? 0.1 : 0.0
-        pr = (trade = :mrio, public_agents = :regional)
-        world(res, t) = sum(res.regional[res.regional.period .== t, :gdp])
-        for (dd, o) in ((d, ModelOptions(; pr...)),
-                        (d, ModelOptions(; pr..., armington = :region)),
-                        (d, ModelOptions(; pr..., armington = :cell,
-                            armington_scope = [:intermediate, :consumption, :government,
-                                               :investment])),
-                        (d, ModelOptions(; pr..., export_transform = :cet)),
-                        (dl, ModelOptions(; pr..., les = true)),
-                        (d, ModelOptions(trade = :mrio)))
-            mm = build(dd, o)
-            res = run_dynamics(mm, dynoff(n_periods = 3, epsilon = eps, gdp_side = :production))
-            @test maximum(abs.(res.sectoral.output .- 1)) > 1e-4    # the shock moves output
-            # both sides read the same cleared markets, so the gap is PATH's residual
-            @test world(res, 3) ≈ buyer_product(mm).q rtol = 1e-9
-            # in the base year each region's volume is its income at unit prices
-            for va in (:market, :factor_cost), ta in (:consuming, :producing)
-                g(side) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 1,
-                    gdp_side = side, gdp_valuation = va, tax_attribution = ta)).regional.gdp)
-                @test g(:production) ≈ g(:income) rtol = 1e-9
-            end
-        end
-        # an extra-system import is a quantity, so the world price moves income alone
-        dt = load_data(datadir("tiny"))
-        mt = build(dt, ruleopts())
-        pw = (n_periods = 2, pwm = (s, t) -> (s == dt.sectors[1] && t == 2) ? 1.2 : 1.0)
-        rt = run_dynamics(mt, dynoff(; pw..., gdp_side = :production))
-        b = buyer_product(mt)
-        hasfixture("tiny") && @test rt.regional.gdp[2] ≈ b.q rtol = 1e-9
-        @test !isapprox(rt.regional.gdp[2], b.v; rtol = 1e-4)
-        reset_model!(mt)
-        ri = run_dynamics(mt, dynoff(; pw..., gdp_side = :income))
-        hasfixture("tiny") && @test abs(ri.regional.gdp[2] / ri.regional.gdp[1] - 1) >
-              10 * abs(rt.regional.gdp[2] / rt.regional.gdp[1] - 1)
-        # the volume has no deflator, while national income still deflates its value terms
-        R = length(d.regions)
-        W = Matrix{Float64}(I, R, R); W[1, R] = 0.2; W[R, R] = 0.8
-        mm = build(d, ModelOptions(; pr..., capital_ownership = W))
-        go(; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 3, epsilon = eps,
-            report_detail = :extended; kw...)))
-        pc = go(gdp_side = :production)
-        pd = go(gdp_side = :production, gdp_deflator = :output_price)
-        @test pc.regional.gdp == pd.regional.gdp
-        @test !isapprox(pc.regional.gni, pd.regional.gni; rtol = 1e-6)
-        # the default aggregate follows the regional measure
-        lv = go(gdp_side = :production, agg_gdp_basis = :auto, agg_units = :level)
-        @test lv.agg.gdp ≈ [world(lv, t) for t in 1:3] rtol = 1e-12
-        ia = go(gdp_side = :income, agg_gdp_basis = :auto, agg_units = :level)
-        @test ia.agg.gdp == go(gdp_side = :income, agg_gdp_basis = :expenditure_market,
-                               agg_units = :level).agg.gdp
-        # a chain from the replicated benchmark agrees until it links at moved prices
-        shk = (s, t) -> (t == 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0
-        pk = (gdp_side = :production, phil = shk, agg_gdp_basis = :auto, agg_units = :level)
-        fb = go(; pk...)
-        ch = go(; pk..., gdp_index = :chained)
-        for t in 1:2
-            @test ch.regional[ch.regional.period .== t, :gdp] ≈
-                  fb.regional[fb.regional.period .== t, :gdp] rtol = 1e-9
-            @test ch.agg.gdp[t] ≈ fb.agg.gdp[t] rtol = 1e-9
-        end
-        @test !isapprox(ch.regional[ch.regional.period .== 3, :gdp],
-                        fb.regional[fb.regional.period .== 3, :gdp]; rtol = 1e-6)
-        @test !isapprox(ch.agg.gdp[3], fb.agg.gdp[3]; rtol = 1e-6)
-        @test !isapprox(ch.agg.gdp[3], world(ch, 3); rtol = 1e-6)   # links do not add
-        @test_throws Refusal go(gdp_side = :income, gdp_index = :chained)
-        @test_throws Refusal go(gdp_side = :production, gdp_index = :chained,
-                                       agg_gdp_basis = :regional)
-        @test_throws Refusal go(gdp_index = :nope)
-        @test_throws Refusal go(agg_gdp_basis = :nope)
-    end
-
-    @testset "net product deducts capital consumption at replacement cost" begin
-        d = load_data(datadir("example_small"))
-        mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
-        go(; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 3,
-            report_detail = :extended, phik = (s, t) -> t >= 2 ? 1.1 : 1.0; kw...)).regional)
-        cfc = [sum(d.cfc0[sectors_in(d, r)]) for r in eachindex(d.regions)]
-        cc(x) = x.gdp .- x.net_product
-        # the two forms coincide on the benchmark stock at benchmark prices
-        for side in (:income, :production)
-            a = go(gdp_side = side, capital_consumption = :rental)
-            b = go(gdp_side = side)
-            t1 = a.period .== 1
-            @test cc(a)[t1] ≈ cc(b)[t1] rtol = 1e-9
-            @test cc(b)[t1] ≈ cfc rtol = 1e-9
-            @test !isapprox(cc(a), cc(b); rtol = 1e-6)
-        end
-        # under accumulation the base is the imputed stock's depreciation, priced at P^I
+# world product from the buyers' side: taxed final purchases, exports, releases, imports
+function buyer_product(mm)
+    d, M, S, Rg = mm.d, mm.m, mm.d.sectors, mm.d.regions
+    n, R = length(S), length(Rg)
+    cfg = resolved(d, mm.opts)
+    fac = [sum(cd_in(M[:AC][id], c) for c in (_pdv(mm, i, mm.arm_r[id]) for i in 1:n)
+               if c !== nothing) / cd_out(M[:AC][id], M[:PCARM][id])
+           for id in eachindex(mm.arm_r)]
+    goods(a, rb) = sum(cd_in(a, c) for c in (_pdv(mm, i, rb) for i in 1:n)
+                       if c !== nothing) +
+                   sum(cd_in(a, M[:PCARM][id]) * fac[id]
+                       for id in eachindex(mm.arm_r) if mm.arm_r[id] == rb; init = 0.0)
+    fx(a) = cfg.keep_external ? cd_in(a, M[:PFX]) : 0.0
+    acts = mm.opts.les ? [(M[:HT][k], r, d.tc0[r]) for ((_, r), k) in mm.ht] :
+                         [(M[:CA][Rg[r]], r, d.tc0[r]) for r in 1:R]
+    if cfg.pub
         pb = public_budgets(d, mm.opts)
-        for side in (:income, :production)
-            x = go(gdp_side = side, capital_consumption = :replacement, capital_accum = true)
-            t3 = x.period .== 3
-            ksc = [value(mm.m[:KSC][r]) for r in d.regions]
-            pinv = [value(mm.m[:PINV][r]) for r in d.regions]
-            pc = [consumer_price(mm, r) for r in d.regions]
-            @test cc(x)[t3] ≈ (pb.i .- pb.di) .* ksc .*
-                              (side === :production ? 1.0 : pinv ./ pc) rtol = 1e-9
+        for r in 1:R
+            push!(acts, (M[:GA][Rg[r]], r, d.tg0[r]), (M[:IA][Rg[r]], r, d.ti0[r]))
+            pb.n[r] > 0 && push!(acts, (M[:NVA][Rg[r]], r, 0.0))
         end
-        @test_throws Refusal go(capital_consumption = :nope)
-        dp = load_data(datadir("example_small"))
-        dp.cfc0[sectors_in(dp, 1)] .= 0.0
-        @test_logs (:warn, r"finds no cfc0") match_mode = :any run_dynamics(
-            build(dp, ModelOptions(trade = :mrio, public_agents = :regional)),
-            dynoff(n_periods = 1, report_detail = :extended,
-                   capital_consumption = :replacement))
+        rel = sum(sum(max.(-v, 0.0)) for v in (d.gov_r, d.inv_r, d.invnt_r))
+    else
+        nb = national_budgets(d)
+        tg = sum(public_take(d.tg0, d.gov_r, d.m_g0)) / nb.g
+        ti = sum(public_take(d.ti0, d.inv_r, d.m_i0)) / nb.i
+        push!(acts, (M[:GA], 1, tg), (M[:IA], 1, ti))
+        nb.n > 0 && push!(acts, (M[:NVA], 1, 0.0))
+        rel = sum(sum(max.(-vec(sum(v, dims = 2)), 0.0))
+                  for v in (d.gov_r, d.inv_r, d.invnt_r))
+    end
+    fin = sum((goods(a, r) + fx(a)) * value(a) / (1 - t0) for (a, r, t0) in acts)
+    mfin = sum(fx(a) * value(a) for (a, _, _) in acts)
+    miv = mi_sectors(d, mm.opts)
+    mq = cfg.keep_external ? sum(d.imp0[j] * value(M[miv[j] ? :MIA : :Y][S[j]])
+                                 for j in 1:n) : 0.0
+    mv = cfg.keep_external ? sum(import_value(mm, miv, j) for j in 1:n) : 0.0
+    x = cfg.keep_external ? sum(value(v) for v in values(row_exports(mm)); init = 0.0) :
+        0.0
+    return (q = fin + x - rel - mq - mfin, v = fin + x - rel - mv - mfin)
+end
+@testset "production gdp is a volume" begin
+    d = load_data(datadir("example_small"))
+    dl = load_data(datadir("example_small"), les = true)
+    eps = (r, t) -> (r == "RegionA" && t >= 2) ? 0.1 : 0.0
+    pr = (trade = :mrio, public_agents = :regional)
+    world(res, t) = sum(res.regional[res.regional.period .== t, :gdp])
+    for (dd, o) in ((d, ModelOptions(; pr...)),
+                    (d, ModelOptions(; pr..., armington = :region)),
+                    (d, ModelOptions(; pr..., armington = :cell,
+                        armington_scope = [:intermediate, :consumption, :government,
+                                           :investment])),
+                    (d, ModelOptions(; pr..., export_transform = :cet)),
+                    (dl, ModelOptions(; pr..., les = true)),
+                    (d, ModelOptions(trade = :mrio)))
+        mm = build(dd, o)
+        res = run_dynamics(mm, dynoff(n_periods = 3, epsilon = eps, gdp_side = :production))
+        @test maximum(abs.(res.sectoral.output .- 1)) > 1e-4    # the shock moves output
+        # both sides read the same cleared markets, so the gap is PATH's residual
+        @test world(res, 3) ≈ buyer_product(mm).q rtol = 1e-9
+        # in the base year each region's volume is its income at unit prices
+        for va in (:market, :factor_cost), ta in (:consuming, :producing)
+            g(side) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 1,
+                gdp_side = side, gdp_valuation = va, tax_attribution = ta)).regional.gdp)
+            @test g(:production) ≈ g(:income) rtol = 1e-9
+        end
+    end
+    # an extra-system import is a quantity, so the world price moves income alone
+    dt = load_data(datadir("small_one_region"))
+    mt = build(dt, ruleopts())
+    pw = (n_periods = 2, pwm = (s, t) -> (s == dt.sectors[1] && t == 2) ? 1.2 : 1.0)
+    rt = run_dynamics(mt, dynoff(; pw..., gdp_side = :production))
+    b = buyer_product(mt)
+    @test rt.regional.gdp[2] ≈ b.q rtol = 1e-9
+    @test !isapprox(rt.regional.gdp[2], b.v; rtol = 1e-4)
+    reset_model!(mt)
+    ri = run_dynamics(mt, dynoff(; pw..., gdp_side = :income))
+    @test abs(ri.regional.gdp[2] / ri.regional.gdp[1] - 1) >
+          10 * abs(rt.regional.gdp[2] / rt.regional.gdp[1] - 1)
+    # the volume has no deflator, while national income still deflates its value terms
+    R = length(d.regions)
+    W = Matrix{Float64}(I, R, R); W[1, R] = 0.2; W[R, R] = 0.8
+    mm = build(d, ModelOptions(; pr..., capital_ownership = W))
+    go(; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 3, epsilon = eps,
+        report_detail = :extended; kw...)))
+    pc = go(gdp_side = :production)
+    pd = go(gdp_side = :production, gdp_deflator = :output_price)
+    @test pc.regional.gdp == pd.regional.gdp
+    @test !isapprox(pc.regional.gni, pd.regional.gni; rtol = 1e-6)
+    # the default aggregate follows the regional measure
+    lv = go(gdp_side = :production, agg_gdp_basis = :auto, agg_units = :level)
+    @test lv.agg.gdp ≈ [world(lv, t) for t in 1:3] rtol = 1e-12
+    ia = go(gdp_side = :income, agg_gdp_basis = :auto, agg_units = :level)
+    @test ia.agg.gdp == go(gdp_side = :income, agg_gdp_basis = :expenditure_market,
+                           agg_units = :level).agg.gdp
+    # a chain from the replicated benchmark agrees until it links at moved prices
+    shk = (s, t) -> (t == 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0
+    pk = (gdp_side = :production, phil = shk, agg_gdp_basis = :auto, agg_units = :level)
+    fb = go(; pk...)
+    ch = go(; pk..., gdp_index = :chained)
+    for t in 1:2
+        @test ch.regional[ch.regional.period .== t, :gdp] ≈
+              fb.regional[fb.regional.period .== t, :gdp] rtol = 1e-9
+        @test ch.agg.gdp[t] ≈ fb.agg.gdp[t] rtol = 1e-9
+    end
+    @test !isapprox(ch.regional[ch.regional.period .== 3, :gdp],
+                    fb.regional[fb.regional.period .== 3, :gdp]; rtol = 1e-6)
+    @test !isapprox(ch.agg.gdp[3], fb.agg.gdp[3]; rtol = 1e-6)
+    @test !isapprox(ch.agg.gdp[3], world(ch, 3); rtol = 1e-6)   # links do not add
+    @test_throws Refusal go(gdp_side = :income, gdp_index = :chained)
+    @test_throws Refusal go(gdp_side = :production, gdp_index = :chained,
+                                   agg_gdp_basis = :regional)
+    @test_throws Refusal go(gdp_index = :nope)
+    @test_throws Refusal go(agg_gdp_basis = :nope)
+end
+
+@testset "net product deducts capital consumption at replacement cost" begin
+    d = load_data(datadir("example_small"))
+    mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional))
+    go(; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 3,
+        report_detail = :extended, phik = (s, t) -> t >= 2 ? 1.1 : 1.0; kw...)).regional)
+    cfc = [sum(d.cfc0[sectors_in(d, r)]) for r in eachindex(d.regions)]
+    cc(x) = x.gdp .- x.net_product
+    # the two forms coincide on the benchmark stock at benchmark prices
+    for side in (:income, :production)
+        a = go(gdp_side = side, capital_consumption = :rental)
+        b = go(gdp_side = side)
+        t1 = a.period .== 1
+        @test cc(a)[t1] ≈ cc(b)[t1] rtol = 1e-9
+        @test cc(b)[t1] ≈ cfc rtol = 1e-9
+        @test !isapprox(cc(a), cc(b); rtol = 1e-6)
+    end
+    # under accumulation the base is the imputed stock's depreciation, priced at P^I
+    pb = public_budgets(d, mm.opts)
+    for side in (:income, :production)
+        x = go(gdp_side = side, capital_consumption = :replacement, capital_accum = true)
+        t3 = x.period .== 3
+        ksc = [value(mm.m[:KSC][r]) for r in d.regions]
+        pinv = [value(mm.m[:PINV][r]) for r in d.regions]
+        pc = [consumer_price(mm, r) for r in d.regions]
+        @test cc(x)[t3] ≈ (pb.i .- pb.di) .* ksc .*
+                          (side === :production ? 1.0 : pinv ./ pc) rtol = 1e-9
+    end
+    @test_throws Refusal go(capital_consumption = :nope)
+    dp = load_data(datadir("example_small"))
+    dp.cfc0[sectors_in(dp, 1)] .= 0.0
+    test_warns(r"^depreciation_fund = :auto finds no cfc0 for RegionA,",
+               r"^capital_consumption = :replacement finds no cfc0 for RegionA,";
+               allow = AUTO_EMISSIONS) do
+        run_dynamics(build(dp, ModelOptions(trade = :mrio, public_agents = :regional)),
+                     dynoff(n_periods = 1, report_detail = :extended,
+                            capital_consumption = :replacement))
     end
 end
 
@@ -1520,15 +1528,16 @@ end
     @test b(ModelOptions(), :nominal) === :nominal
     # a money-held deficit path nets its money benchmark without a pin
     au = (; debt_deviation_basis = :auto)
-    dt = load_data(datadir("tiny"))
+    dt = load_data(datadir("example_small"))
     D = 0.02 * dt.g0
     path = (r, t) -> dt.govdef0 + (t >= 2 ? D : 0.0)
     mt = build(dt, ModelOptions(fiscal = :balanced, fiscal_instrument = :ty))
+    da(res) = res.regional.debt[res.regional.region .== dt.regions[1]]
     r0 = run_dynamics(mt, dynoff(; n_periods = 4, gdef_path = path, au...))
     reset_model!(mt)
     ri = run_dynamics(mt, dynoff(; n_periods = 4, gdef_path = path, debt_interest = 0.05, au...))
-    hasfixture("tiny") && @test r0.regional.debt[2:4] ≈ [D, 2D, 3D] rtol = 1e-9
-    hasfixture("tiny") && @test ri.regional.debt[2:4] ≈ [D, 2.05D, 1.05 * 2.05D + D] rtol = 1e-9
+    @test da(r0)[2:4] ≈ [D, 2D, 3D] rtol = 1e-9
+    @test da(ri)[2:4] ≈ [D, 2.05D, 1.05 * 2.05D + D] rtol = 1e-9
     reset_model!(mt)
     @test run_dynamics(mt, dynoff(n_periods = 4, gdef_path = path,
                                   debt_deviation_basis = :nominal)).regional.debt ==
