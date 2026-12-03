@@ -10,7 +10,7 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [compat]
 # :cell reaches MPSGE internal structs; a version bump can break it silently
-MPSGE = "=0.7.1"
+MPSGE = "=0.7.2"
 Arrow = "2"
 CSV = "0.10"
 DataFrames = "1"
