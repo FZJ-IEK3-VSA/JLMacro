@@ -4,8 +4,7 @@ using PATHSolver
 import JSON
 
 # courtesy licence to 2035-12-31; PATH_LICENSE_STRING overrides
-const PATH_LICENSE = "1259252040&Courtesy&&&USR&GEN2035&5_1_2026&1000&PATH&GEN&31_12_2035&\
-    0_0_0&6000&0_0"
+const PATH_LICENSE = "XXXXX"
 set_path_license() = haskey(ENV, "PATH_LICENSE_STRING") ||
     PATHSolver.c_api_License_SetString(PATH_LICENSE)
 
