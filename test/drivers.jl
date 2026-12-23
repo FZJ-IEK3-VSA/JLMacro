@@ -10,11 +10,9 @@
                       dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? e : 0.0)))
     r1 = run_montecarlo(d, ModelOptions(), dyn, rspec, 4; seed = 1)
     r2 = run_montecarlo(d, ModelOptions(), dyn, rspec, 4; seed = 1)
-    # Per-draw seeding is reproducible; the tolerance absorbs PATH residual noise.
-    same(a, b) = all(((isnan(x) && isnan(y)) || isapprox(x, y; rtol = 1e-6))
-                     for (x, y) in zip(a, b))
-    @test same(r1.draws[:gdp], r2.draws[:gdp])
-    @test same(r1.draws[:consumption], r2.draws[:consumption])
+    # per-draw seeding reproduces each draw bit for bit (0.0 measured), NaN padding included
+    @test isequal(r1.draws[:gdp], r2.draws[:gdp])
+    @test isequal(r1.draws[:consumption], r2.draws[:consumption])
     @test r1.n_ok + r1.n_truncated + r1.n_failed == 4    # every draw accounted for
     # a draw outside the closure's ranges is refused alone, and in every draw it is the spec's
     bad_lab = MCSpec(labour = rng -> LabourClosure(alpha = 2.0))
@@ -23,12 +21,20 @@
     c = sum(rand(MersenneTwister(hash((1, i)))) for i in 1:2) / 2
     half = MCSpec(labour = rng -> rand(rng) < c ? LabourClosure(alpha = 2.0) :
                                   real_wage_curve(beta = 0.1))
-    rf = @test_logs (:warn, r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: labour alpha") run_montecarlo(
-        d, ModelOptions(), dyn, half, 2; seed = 1)
+    rf = @test_logs((:warn,
+                     r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: labour alpha"),
+                    run_montecarlo(d, ModelOptions(), dyn, half, 2; seed = 1))
     @test rf.n_failed == 1 && rf.n_ok + rf.n_truncated == 1
     # an error that is neither a refusal nor a failed draw is the code's, and stops the run
     @test_throws MethodError run_montecarlo(d, ModelOptions(), dyn,
         MCSpec(dyn = rng -> dynoff(n_periods = 3, phil = (s, t) -> t == 2 ? "x" : 1.0)), 1)
+    # so does an ErrorException that is no stop of the run, as an internal guard raises
+    guard(s, t) = t == 2 ? error("an internal guard") : 1.0
+    @test_throws r"^an internal guard$" run_montecarlo(d, ModelOptions(), dyn,
+        MCSpec(dyn = rng -> dynoff(n_periods = 3, phil = guard)), 1)
+    @test !_draw_fails(ErrorException("an internal guard"))
+    @test _draw_fails(RunStop("benchmark does not replicate: INFEASIBLE"))
+    @test !_draw_fails(ErrorException("period 2: an internal guard"))
     # the recorded set follows run_dynamics, and both selectors are honoured
     @test issubset([:investment, :co2], keys(r1.draws))
     @test issubset(["investment_mean", "exports_q95"],
@@ -116,8 +122,8 @@
     # each draw opens on its own ur0, and solves as a fresh build of its closure
     @test ru.regional[:unemployment][:, 1, :] ≈ repeat(last.(bu), 1, length(d.regions)) atol = 1e-7
     lb = LabourClosure(beta = bu[1][1], sigma = 1, ur0 = bu[1][2])
-    @test ru.draws[:gdp][1, :] ≈
-          run_dynamics(build(d, ModelOptions(labour = lb)), dyn).agg.gdp rtol = 1e-6
+    @test isequal(ru.draws[:gdp][1, :],
+                  run_dynamics(build(d, ModelOptions(labour = lb)), dyn).agg.gdp)
     @test_throws r"every draw .* refused.*ur0 must lie" run_montecarlo(d, opts, dyn,
         MCSpec(labour = rng -> LabourClosure(ur0 = 1 + rand(rng))), 1)
 end
@@ -161,8 +167,7 @@ end
                          seed = 11)
     alone = run_scenarios(d, [b]; seed = 11)
     # the draw must not depend on the scenario's position, else mc_effect is unpaired
-    @test all(isapprox(x, y; rtol = 1e-6)
-              for (x, y) in zip(both["b"].draws[:consumption], alone["b"].draws[:consumption]))
+    @test isequal(both["b"].draws[:consumption], alone["b"].draws[:consumption])
     # and the drawn elasticity must bite, else the check above holds vacuously
     @test length(unique(round.(both["b"].draws[:consumption][:, 3], digits = 8))) == 3
     eff = mc_effect(both["a"], both["b"])
@@ -180,6 +185,120 @@ end
 
 # Opt-in: spins up worker processes. JLMACRO_TEST_DISTRIBUTED=1.
 if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
+    # run_group's serial runs, taken before a worker is up
+    nprocs() == 1 || rmprocs(workers())
+    group_go(d, o, sc) = Test.collect_test_logs() do
+        told = String[]
+        out = try
+            run_group(d, o, sc; report = (n, _) -> push!(told, n))
+        catch e
+            e
+        end
+        (out, told)
+    end
+    gsm, gop = load_data(datadir("example_small")), load_data(datadir("small_open"))
+    gpulse, gneg = (s, t) -> t == 3 ? 1.05 : 1.0, (s, t) -> t == 2 ? -1.0 : 1.0
+    steered(; kw...) = DynOptions(; n_periods = 4, debt_feedback = :path, kw...)
+    gcap(f) = t -> t >= 2 ? f * sum(gsm.co2) : sum(gsm.co2)
+    gnf(r) = dynoff(n_periods = 4, nfa_interest = r, nfa0 = [1e5, -1e5, 0.0],
+                    nfa_feedback = :consumption, nfa_feedback_speed = :measured)
+    gext = ModelOptions(public_agents = :regional,
+                        external = fixed_foreign_savings(scope = :regional, incidence = 1.0))
+    groups = [(gsm, ruleopts(), [("a", cons_shock(gsm)), ("b", dynoff(n_periods = 4)),
+                                 ("c", cons_shock(gsm; T = 5))]),
+              (gop, ModelOptions(), [("n", steered(debt_steer_offset = :none)),
+                                     ("s", steered(phil = gpulse)), ("s2", steered())]),
+              (gsm, ModelOptions(carbon = :ets),
+               [("a", dynoff(n_periods = 3, ets_cap = gcap(0.97))),
+                ("b", dynoff(n_periods = 3, ets_cap = gcap(0.99))),
+                ("c", dynoff(n_periods = 3))]),
+              (gsm, gext, [("a", gnf(0.01)), ("b", gnf(0.02)), ("c", gnf(0.01))]),
+              (gsm, ModelOptions(), [("a", dynoff(n_periods = 3, phil = gpulse)),
+                                     ("b", dynoff(n_periods = 3, phil = gneg)),
+                                     ("c", dynoff(n_periods = 3))])]
+    group_serial = [group_go(g...) for g in groups]
+    # a build its options refuse, and a group whose second run ends its worker's process
+    grefused = (gsm, ModelOptions(fiscal_tax_floor = :nope),
+                [("a", dynoff(n_periods = 3)), ("b", dynoff(n_periods = 3))])
+    gexit = (gsm, ModelOptions(),
+             [("a", dynoff(n_periods = 3, phil = gpulse)),
+              ("b", dynoff(n_periods = 3, phil = (s, t) -> (myid() == 1 || exit(); 1.0))),
+              ("c", dynoff(n_periods = 3))])
+    refused_serial, exit_serial = group_go(grefused...), group_go(gexit...)
+
+    @testset "check_growth with workers up matches its serial run, logs and all" begin
+        d = load_data(datadir("example_small"))
+        go() = Test.collect_test_logs() do
+            check_growth(build(d, ModelOptions(baseline_scale = true)),
+                         dynoff(n_periods = 4, polish_tol = 1e-13))
+        end
+        nprocs() == 1 || rmprocs(workers())
+        l0, c0 = go()
+        addprocs(2)
+        l1, c1 = go()
+        @test isequal(c0, c1)
+        @test [(l.level, l.message) for l in l0] == [(l.level, l.message) for l in l1]
+    end
+
+    @testset "run_group on workers matches its serial run: results, order, logs, errors" begin
+        fr(r) = [getfield(r, f) for f in (:agg, :regional, :sectoral, :status)]
+        @test group_serial[end][2][1] isa Refusal
+        for (g, (l0, (s, t0))) in zip(groups, group_serial)
+            l1, (p, t1) = group_go(g...)
+            @test t0 == t1
+            @test [(l.level, l.message) for l in l0] == [(l.level, l.message) for l in l1]
+            @test s isa Exception ? typeof(p) == typeof(s) && p.msg == s.msg :
+                  keys(p) == keys(s) && all(isequal(fr(p[k]), fr(s[k])) for k in keys(s))
+        end
+        # a chunk is taken where it starts as the run before it leaves the build, else run again
+        function joins(d, o, sc)
+            tok = (myid(), _MC_SPREAD_RUN[] += 1)
+            cs = _group_spread(workers(), tok, d, o, sc)
+            r = fetch.(getfield.(cs, :f))
+            _group_drop(cs, tok)
+            return isequal(r[1].s1, r[2].s0)
+        end
+        # a reset build starts as a fresh one, after a steered, an ETS or a foreign-rate run
+        @test all(g -> joins(g...), groups[1:end-1])
+        @test all(w -> remotecall_fetch(Core.eval, w, Main, :(isempty(_MC_SPREAD))), workers())
+    end
+
+    @testset "run_group on workers: a refused build, a worker that exits, as serially" begin
+        fr(r) = [getfield(r, f) for f in (:agg, :regional, :sectoral, :status)]
+        msgs(ls) = [(l.level, l.message) for l in ls]
+        l0, (s, t0) = refused_serial
+        l1, (p, t1) = group_go(grefused...)
+        @test s == unknown_value(:fiscal_tax_floor, :nope) && p == s
+        @test isempty(t0) && isempty(t1) && msgs(l0) == msgs(l1)
+        @test nworkers() == 2
+        l0, (s, t0) = exit_serial
+        l1, (p, t1) = group_go(gexit...)
+        @test timedwait(() -> nworkers() == 1, 60.0) === :ok
+        @test t0 == t1 == ["a", "b", "c"] && msgs(l0) == msgs(l1)
+        @test keys(p) == keys(s) && all(isequal(fr(p[k]), fr(s[k])) for k in keys(s))
+        @test all(w -> remotecall_fetch(Core.eval, w, Main, :(isempty(_MC_SPREAD))), workers())
+        addprocs(1)
+        _load_workers(get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE))
+    end
+
+    @testset "an unsolved build sent to a worker runs there as here" begin
+        lic = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE)
+        _load_workers(lic)
+        rep = (report_detail = :extended, sector_accounts = true, agg_units = :level)
+        for (d, o, dy) in ((gsm, ModelOptions(baseline_scale = true),
+                            dynoff(; n_periods = 4, rep...)),
+                           (gsm, ModelOptions(les = true),
+                            dynoff(; n_periods = 4, phil = gpulse, rep...)),
+                           (gsm, ModelOptions(carbon = :ets),
+                            dynoff(n_periods = 3, ets_cap = gcap(0.99))),
+                           (load_data(datadir("example_big")), ModelOptions(),
+                            dynoff(; n_periods = 3, rep...)))
+            mm = test_warns(() -> build(d, o); allow = AUTO_EMISSIONS)
+            go = (m, y) -> (r = run_dynamics(m, y); [getfield(r, f) for f in (:agg, :regional)])
+            @test isequal(remotecall_fetch(go, first(workers()), mm, dy), go(mm, dy))
+        end
+    end
+
     @testset "montecarlo distributed matches serial" begin
         d = load_data(datadir("small_one_region"))
         dyn = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0)
@@ -188,10 +307,9 @@ if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
         lic = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE)
         s = run_montecarlo(d, ModelOptions(), dyn, spec, 6; nworkers = 1, seed = 7, license = lic)
         p = run_montecarlo(d, ModelOptions(), dyn, spec, 6; nworkers = 2, seed = 7, license = lic)
-        same(a, b) = all(((isnan(x) && isnan(y)) || isapprox(x, y; rtol = 1e-6))
-                         for (x, y) in zip(a, b))
-        @test same(s.draws[:gdp], p.draws[:gdp])
-        @test same(s.draws[:consumption], p.draws[:consumption])
+        # two workers reproduce the serial draws bit for bit, the sector moments folded alike
+        @test isequal(s.draws, p.draws) && isequal(s.regional, p.regional)
+        @test isequal(s.sectoral, p.sectoral) && isequal(s.sectoral_complete, p.sectoral_complete)
         @test (s.n_ok, s.n_truncated, s.n_failed) == (p.n_ok, p.n_truncated, p.n_failed)
     end
 
@@ -202,22 +320,86 @@ if get(ENV, "JLMACRO_TEST_DISTRIBUTED", "") == "1"
         sc = [
             MCScenario(name = "base", dyn = dynoff(n_periods = 3), ndraws = 5),
             MCScenario(name = "shock", dyn = dynoff(n_periods = 3, epsilon = shk),
-                spec = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng))),
+                spec = MCSpec(elasticities = Dict{Symbol,Function}(
+                    :ESUB_X => rng -> 1.5 + rand(rng))),
                 ndraws = 5),
             MCScenario(name = "klems", opts = ModelOptions(production = :klems, skills = true),
                 dyn = dynoff(n_periods = 3), ndraws = 4),
         ]
         s = run_scenarios(d, sc; nworkers = 1, seed = 4, license = lic)
         p = run_scenarios(d, sc; nworkers = 2, seed = 4, license = lic)
-        same(a, b) = all(((isnan(x) && isnan(y)) || isapprox(x, y; rtol = 1e-6))
-                         for (x, y) in zip(a, b))
+        # each scenario's draws and sector moments match the serial ones bit for bit
         for k in keys(s)
-            @test same(s[k].draws[:gdp], p[k].draws[:gdp])
-            @test same(s[k].draws[:consumption], p[k].draws[:consumption])
+            @test isequal(s[k].draws, p[k].draws) && isequal(s[k].skill, p[k].skill)
+            @test isequal(s[k].sectoral, p[k].sectoral)
             @test (s[k].n_ok, s[k].n_truncated, s[k].n_failed) ==
                   (p[k].n_ok, p[k].n_truncated, p[k].n_failed)
         end
     end
+
+    @testset "measured scenarios on workers match serial, the workers' builds dropped" begin
+        d = load_data(datadir("small_open"))
+        lic = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE)
+        y = DynOptions(n_periods = 3, debt_feedback = :path)
+        spec = MCSpec(elasticities = Dict{Symbol,Function}(:ESUB_X => rng -> 1.5 + rand(rng)))
+        sc = [MCScenario(name = "a", dyn = y, spec = spec, ndraws = 3),
+              MCScenario(name = "b", dyn = _with(y; debt_interest = 0.01), spec = spec,
+                         ndraws = 3)]
+        s = run_scenarios(d, sc; nworkers = 1, seed = 3, license = lic)
+        p = run_scenarios(d, sc; nworkers = 2, seed = 3, license = lic)
+        @test all(r -> r.n_ok == 3, values(s))
+        for k in keys(s), f in fieldnames(MCResult)
+            @test isequal(getfield(s[k], f), getfield(p[k], f))
+        end
+        @test all(w -> remotecall_fetch(Core.eval, w, Main, :(isempty(_MC_SPREAD))), workers())
+    end
+
+    @testset "run_scenarios on workers: a refused build, a worker that exits, as serially" begin
+        d = load_data(datadir("small_one_region"))
+        lic = get(ENV, "PATH_LICENSE_STRING", PATH_LICENSE)
+        y = dynoff(n_periods = 3, epsilon = (r, t) -> t == 2 ? 0.2 : 0.0)
+        bad = [MCScenario(name = n, opts = ModelOptions(fiscal_tax_floor = :nope), dyn = y,
+                          ndraws = 2) for n in ("a", "b")]
+        for nw in (1, 2)
+            @test_throws unknown_value(:fiscal_tax_floor, :nope) run_scenarios(d, bad;
+                nworkers = nw, seed = 4, license = lic)
+        end
+        @test nworkers() == 2
+        # a draw on the last worker ends its process: the run goes on with the one left
+        wk = last(workers())
+        spec = MCSpec(labour = rng -> (myid() == wk && exit();
+                                       real_wage_curve(beta = 0.05 + 0.15rand(rng))))
+        s = run_montecarlo(d, ModelOptions(), y, spec, 6; nworkers = 1, seed = 7, license = lic)
+        p = run_montecarlo(d, ModelOptions(), y, spec, 6; nworkers = 2, seed = 7, license = lic)
+        @test timedwait(() -> nworkers() == 1, 60.0) === :ok && s.n_ok == 6
+        for f in fieldnames(MCResult)
+            @test isequal(getfield(s, f), getfield(p, f))
+        end
+        @test all(w -> remotecall_fetch(Core.eval, w, Main, :(isempty(_MC_SPREAD))), workers())
+        addprocs(1)
+        _load_workers(lic)
+    end
+end
+
+@testset "copies of a build made ready run as copies of the build, drawn or not" begin
+    d = load_data(datadir("example_small"))
+    dyn = cons_shock(d; T = 4)
+    mm, rd = build(d, ruleopts()), _ready!(build(d, ruleopts()))
+    hh(m) = [start_value(MPSGE.get_variable(c)) for c in MPSGE.demand_consumers(m.m)]
+    # the build keeps its own starts; its copies start their consumers at their first solve
+    @test isequal(hh(rd), hh(mm)) && _ready!(rd) === rd
+    @test jump_model(rd.m).optimize_hook isa _FirstSolve
+    frames(r) = [getfield(r, f) for f in (:agg, :regional, :sectoral, :status)]
+    @test isequal(frames(run_dynamics(deepcopy(mm), dyn)), frames(run_dynamics(deepcopy(rd), dyn)))
+    # an elasticity and a wage curve set on the copy move its consumers' incomes alike
+    function drawn(m)
+        c = deepcopy(m)
+        set_elasticity!(c, :ESUB_X, 2.7)
+        set_labour!(c, real_wage_curve(beta = 0.12))
+        return frames(run_dynamics(c, dyn))
+    end
+    @test isequal(drawn(build(d, ruleopts(labour = real_wage_curve()))),
+                  drawn(_ready!(build(d, ruleopts(labour = real_wage_curve())))))
 end
 
 @testset "run_group + compare_to_baseline" begin
@@ -282,6 +464,8 @@ end
         @test isfile(joinpath(dir, "effect_regional.arrow"))
     end
     @test_throws Refusal run_group(d, opts, scen; reference = "nope")
+    @test_throws Refusal("unknown layout :wide; pick from :scenario, :combined") run_group(d,
+        opts, scen; layout = :wide)
     @test_throws Refusal run_group(d, opts, [("x_effect", dynoff(n_periods = 2))])
 end
 
@@ -292,7 +476,8 @@ end
     mktempdir() do dir
         out = run_group(de, ModelOptions(), scen; resultsdir = dir, frames = (:agg, :status),
                         layout = :combined)
-        extra = ["steer_steps", "steer_gap", "steer_noise", "twin_status"]
+        extra = ["steer_steps", "steer_gap", "steer_noise", "twin_status", "steer_first_gap",
+                 "steer_shift"]
         @test setdiff(names(out["s"].status), names(out["n"].status)) == extra
         st = DataFrame(Arrow.Table(joinpath(dir, "status.arrow")))
         @test nrow(st) == 6 && names(st) == ["scenario"; names(out["s"].status)]
@@ -338,6 +523,12 @@ end
         MCSpec(armington_band = :estimates, elasticity_multipliers = mul))
     @test_throws r"which the spec also draws" mc(opt(:mean),
         MCSpec(armington_band = :estimates, elasticities = lev))
+    lm = [:ESUB_X => rng -> 1.0, :ESUB_C => rng -> 1.0]
+    for ps in (lm, reverse(lm))
+        @test_throws Refusal("ESUB_C, ESUB_X drawn as a level and as a multiplier; the multiplier \
+            rescales the base and discards the level draw") mc(opt(:mean), MCSpec(elasticities =
+            Dict{Symbol,Function}(ps), elasticity_multipliers = Dict{Symbol,Function}(ps)))
+    end
     @test_throws Refusal mc(opt(:mean), MCSpec(armington_band = :nope))
     @test_throws r"builds no origin nest" mc(ModelOptions(trade = :mrio, armington = :none,
         public_agents = :regional), MCSpec(armington_band = :estimates))
@@ -350,9 +541,10 @@ end
         klems_values = :sector), MCSpec(elasticities = Dict{Symbol,Function}(
             :SIGMA_KLE => rng -> 0.5)))
     # a level draw on a nest the build leaves out is named, not refused
-    rh = @test_logs (:warn, r"^scenario \"scenario\" draws SIGMA_HM, whose nests its options do not build") mc(
-        ModelOptions(trade = :mrio, production = :klems, klems_values = :sector),
-        MCSpec(elasticities = Dict{Symbol,Function}(:SIGMA_HM => rng -> 0.5)))
+    rh = @test_logs((:warn,
+                     r"^scenario \"scenario\" draws SIGMA_HM, whose nests its options do not build"),
+                    mc(ModelOptions(trade = :mrio, production = :klems, klems_values = :sector),
+                       MCSpec(elasticities = Dict{Symbol,Function}(:SIGMA_HM => rng -> 0.5))))
     @test rh.n_ok == 1
     # a draw is checked whether or not its nest is built
     @test_throws r"needs length" mc(ModelOptions(trade = :mrio), MCSpec(elasticities =
@@ -412,8 +604,10 @@ end
     @test sprint(showerror, Refusal("x")) == sprint(showerror, ErrorException("x"))
     # one draw refused and one solved, split at the midpoint of the draws' first uniforms
     c = sum(rand(MersenneTwister(hash((0, i)))) for i in 1:2) / 2
-    res = test_warns(() -> run_montecarlo(d2, o, base, MCSpec(dyn = rng -> rand(rng) < c ? dyx : base), 2),
-                     r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: "; allow = AUTO_EMISSIONS)
+    res = test_warns(() -> run_montecarlo(d2, o, base,
+                                          MCSpec(dyn = rng -> rand(rng) < c ? dyx : base), 2),
+                     r"^1 of 2 draws of scenario scenario are refused, draw \d+ with: ";
+                     allow = AUTO_EMISSIONS)
     @test res.n_failed == 1 && res.n_ok == 1
     # measured on each drawn model, a refusal in every draw is likewise the specification's
     @test_throws r"every draw of scenario scenario" run_montecarlo(d2, o, dyx,
@@ -464,8 +658,9 @@ end
     @test nrow(run_dynamics(build(dp, rule), _with(big; closure = :frozen)).agg) == 2
     # the floor meets the spending and the interest together, so a positive one offsets the other
     @test _spend(1.0, -0.75, 0.5, 0.5, "RegionA", 2) == (0.75, 1.0)
-    @test_throws r"the spending out of the foreign stock and the interest on the stocks take" _spend(
-        1.0, -0.5, -0.25, 0.5, "RegionA", 2)
+    @test_throws(
+        r"the spending out of the foreign stock and the interest on the stocks take",
+        _spend(1.0, -0.5, -0.25, 0.5, "RegionA", 2))
     sig = (; n_periods = 2, nfa_interest = r, interest_entry = :signal)
     po = ModelOptions(public_agents = :regional)
     @test_throws r"household = :propensity takes it" run_dynamics(build(dp, po), dynoff(; sig...))
@@ -475,17 +670,63 @@ end
                                                dynoff(n_periods = 2, interest_entry = :signal))
     @test_throws r"holds at base in every region" run_dynamics(build(dp, rule),
         dynoff(; sig..., nfa_feedback = :none, closure = :frozen))
-    @test_throws r"unknown interest_entry" run_dynamics(build(dp, rule),
+    @test_throws unknown_value(:interest_entry, :wealth) run_dynamics(build(dp, rule),
         dynoff(n_periods = 2, interest_entry = :wealth))
     # in the signal the foreign interest makes the measured rate follow the stock's sign
     @test_throws r"interest_entry = :budget" run_dynamics(build(dp, rule), dynoff(; sig...))
     @test_throws r"interest_entry = :budget" _check_options(rule, DynOptions(; sig...), dp)
     # nothing accrues in a single period, or on a zero debt the balanced closure holds
     @test_throws r"this run has one period" _check_options(rule,
-                                                           _with(dynoff(; sig...); n_periods = 1), dp)
+        _with(dynoff(; sig...); n_periods = 1), dp)
     bl = ruleopts(public_agents = :regional, fiscal = :balanced, fiscal_instrument = :lump_sum)
     nc = DynOptions(n_periods = 2, debt_interest = r, interest_entry = :signal)
     @test_throws r"pays no coupon" _check_options(bl, nc, dp)
     @test_throws r"pays no coupon" run_montecarlo(dp, bl, nc, MCSpec(), 1)
     @test _check_options(bl, _with(nc; gdef_path = (x, t) -> 1.0), dp) === nothing
+end
+
+@testset "a draw that stalls short of the horizon: its prefix in the bands, or dropped whole" begin
+    d = load_data(datadir("small_one_region"))
+    dyn = dynoff(n_periods = 3, solve_continuation = :none)
+    c = sum(rand(MersenneTwister(hash((1, i)))) for i in 1:2) / 2
+    pw(t0, x) = dynoff(n_periods = 3, solve_continuation = :none,
+                       pwm = (s, t) -> t >= t0 ? x : 1.0)
+    stall = MCSpec(dyn = rng -> rand(rng) < c ? pw(3, 1.2) : pw(2, 1.01))
+    r = test_warns(() -> run_montecarlo(d, ModelOptions(), dyn, stall, 2; seed = 1),
+                   r"^period 3: [A-Z_]+; trajectory truncated at period 2$")
+    @test (r.n_ok, r.n_truncated) == (1, 1)
+    i = only(findall(!isnan, r.draws[:gdp][:, 3]))
+    kept = mc_bands(r; vars = [:gdp])
+    @test kept.n == [2, 2, 1] && isequal(kept, mc_bands(r; vars = [:gdp], truncated = :prefix))
+    full = mc_bands(r; vars = [:gdp], truncated = :dropped)
+    @test full.n == [1, 1, 1] && full.gdp_mean == r.draws[:gdp][i, :] ./ r.draws[:gdp][i, 1] .- 1
+    @test kept.gdp_mean[3] == full.gdp_mean[3] && kept.gdp_mean[2] != full.gdp_mean[2]
+    @test all(==(1), mc_bands(r; frame = :regional, vars = [:gdp], truncated = :dropped).n)
+    # below min_coverage the prefix's last period is blanked; dropped, every period stands
+    @test isnan(test_warns(() -> mc_bands(r; vars = [:gdp], min_coverage = 0.9),
+        r"^band refused below min_coverage in period\(s\) 3; 1 of 2 draws reach the horizon$"
+    ).gdp_mean[3])
+    @test !any(isnan, mc_bands(r; vars = [:gdp], min_coverage = 0.9, truncated = :dropped).gdp_mean)
+    # a pair drops a draw that stalls in either result
+    @test mc_effect(r, r; vars = [:gdp]).n == [2, 2, 1]
+    @test mc_effect(r, r; vars = [:gdp], truncated = :dropped).n == [1, 1, 1]
+    # the sector frame alike
+    @test mc_sectoral(r) === r.sectoral && unique(r.sectoral.n) == [2, 1]
+    sf = mc_sectoral(r; truncated = :dropped)
+    @test all(==(1), sf.n) && nrow(sf) == 3 * length(d.sectors)
+    @test sf.output_mean[sf.period .== 2] != r.sectoral.output_mean[r.sectoral.period .== 2]
+    for f in (() -> mc_bands(r; truncated = :all), () -> mc_effect(r, r; truncated = :all),
+              () -> mc_sectoral(r; truncated = :all))
+        @test_throws "truncated = :all; give :prefix, which keeps a truncated draw's periods in \
+            the bands, or :dropped, which drops it whole" f()
+    end
+    # per-draw fits asking evaluation = :distributed run serially on their draw's worker
+    sc = [MCScenario(name = "b"), MCScenario(name = "a")]
+    bl = Dict(k => (draw = :refit, lean = (; evaluation = :distributed)) for k in 1:2)
+    serial = (:info,
+        r"^run_scenarios: the per-draw fits of a, b run serially, each on its draw's worker; evaluation = :distributed serves a fit run alone$")
+    @test test_warns(() -> _mc_serial_fits(sc, bl, :workers), serial;
+                     min_level = Test.Logging.Info) == ["a", "b"]
+    @test test_warns(() -> _mc_serial_fits(sc, bl, :parent); min_level = Test.Logging.Info) ==
+          ["a", "b"]
 end

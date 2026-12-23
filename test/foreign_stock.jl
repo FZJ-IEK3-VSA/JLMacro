@@ -33,8 +33,8 @@
     @test nfa_feedback_speeds(mc, DynOptions(; nf..., nfa_feedback_speed = v)) == v
     @test_throws r"non-negative" nfa_feedback_speeds(mo,
         DynOptions(; nf..., nfa_feedback_speed = -0.1))
-    @test_throws r"unknown nfa_feedback_speed" nfa_feedback_speeds(mo,
-        DynOptions(; nf..., nfa_feedback_speed = :fast))
+    @test_throws unknown_value(:nfa_feedback_speed, :fast) nfa_feedback_speeds(
+        mo, DynOptions(; nf..., nfa_feedback_speed = :fast))
     @test nfa_feedback_of(open_, DynOptions(nfa_interest = r,
                                             nfa_feedback = :auto)) === :consumption
     @test nfa_feedback_of(open_, DynOptions(nfa_feedback = :auto)) === :none
@@ -129,7 +129,7 @@
         nfa_rate_update = :state, measurement_paths = :policies, payroll_tax = (r, t) -> 0.0), dp)
     @test_throws r"no such period" _check_options(paid,
         DynOptions(; nf..., n_periods = 2, nfa_rate_update = :state), dp)
-    @test_throws r"unknown nfa_rate_update" _check_options(paid,
+    @test_throws unknown_value(:nfa_rate_update, :always) _check_options(paid,
         DynOptions(; nf..., nfa_rate_update = :always), dp)
     # the regime's drivers are every path the measurements' copies reset
     fs = [f for f in fieldnames(DynOptions)
@@ -144,7 +144,8 @@
     rec(f) = (g = something(getfield(DynOptions(), f), (a...) -> 0.0);
               (a...) -> (a[end] == 1 && push!(seen, f); g(a...)))
     dr = DynOptions(; (f => rec(f) for f in DRIVER_FIELDS
-                     if f ∉ (:gdef_path, :ets_cap, :return_path))...)
+                     if f ∉ (:gdef_path, :gdef_share, :ets_cap, :ets_segment_cap, :ets_free,
+                             :return_path))...)
     dcr = _start_run(build(d2, ot), dr)
     empty!(seen)
     _drive_policy!(dcr, _Carrier((; t = 1, ps = PeriodStat())))
@@ -175,7 +176,7 @@
     @test_throws r"over two periods" _check_options(paid, DynOptions(; nf..., n_periods = 2,
                                                                      imp...), dp)
     @test_throws r"nfa_rate_map sets the map" _check_options(open_, DynOptions(; imp...), dp)
-    @test_throws r"unknown nfa_rate_map" _check_options(open_,
+    @test_throws unknown_value(:nfa_rate_map, :system) _check_options(open_,
         DynOptions(nfa_interest = r, nfa_rate_map = :system), dp)
     @test_throws r"nfa_rate_map sets the map" run_dynamics(build(dp, open_),
         dynoff(; n_periods = 1, nfa_interest = r, imp...))
@@ -195,7 +196,10 @@
     @test_throws r"which this run does not measure" run_dynamics(build(dp, open_),
         dynoff(n_periods = 1, nfa_interest = r, nfa_rate_weights = :own_response))
     # a foreign rate at the steer speed would place the target root at one or above
-    @test_throws r"at or above one" _check_options(open_, DynOptions(nfa_interest = th), dp)
+    grows = Regex("^nfa_feedback_speed = :measured needs a target speed above nfa_interest, or \
+                   the stock compounds; raise debt_feedback_speed or nfa_target_speed, or give the \
+                   rates\$")
+    @test_throws grows _check_options(open_, DynOptions(nfa_interest = th), dp)
     # a target at the lowest root any rate reaches, at a whole stock, lies within that root's error
     rt(k) = maximum(abs, eigvals(mpaid.impact(fill(k, R))))
     @test_throws r"lowest root" nfa_feedback_speeds(build(dp, paid), DynOptions(; nf..., imp...,
@@ -219,8 +223,8 @@
         nfa_target_speed = r), dp)
     @test_throws r"a rate varies by region" _check_options(paid, DynOptions(; nf...,
         nfa_target_speed = [0.08, 0.06, 0.08]), dp)
-    @test_throws r"unknown nfa_target_speed" _check_options(paid, DynOptions(; nf...,
-        nfa_target_speed = :fast), dp)
+    @test_throws unknown_value(:nfa_target_speed, :fast) _check_options(paid,
+        DynOptions(; nf..., nfa_target_speed = :fast), dp)
     @test_throws r"debt_feedback_speed sets the steer" _check_options(paid, DynOptions(; nf...,
         debt_feedback_speed = 0.1, nfa_target_speed = 0.08), dp)
     # the stocks' own settings are refused before a run and before a draw
@@ -257,8 +261,8 @@
                                            nfa_spending_entry = :signal)) === :none
     test_warns(() -> run_dynamics(build(dp, rule), dynoff(n_periods = 2, nfa_interest = r,
                                                           nfa_spending_entry = :signal)),
-               r"^nfa_feedback = :auto builds no spending out of the foreign stock under nfa_spending_entry = :signal, so the stock is unsteered";
-               allow = AUTO_EMISSIONS)
+               r"^nfa_feedback = :auto leaves the foreign stock unsteered under nfa_spending_entry = :signal"
+               ; allow = AUTO_EMISSIONS)
     gr(fb; a = 1.02, kw...) = run_cached(build(dp, ruleopts(public_agents = :regional,
         nfa_interest_incidence = :paid)), DynOptions(; n_periods = 40, nfa_interest = r,
         phil = (s, t) -> t == 3 ? a : 1.0, report_detail = :extended, nfa_feedback = fb, kw...))
@@ -287,7 +291,9 @@
     @test abs(kpos - kneg) <= 1.56e-4
     @test_throws r"household = :propensity spends it" run_dynamics(build(dp, open_),
         dynoff(n_periods = 2, nfa_interest = r, nfa_spending_entry = :signal))
-    @test_throws r"one response for either sign" run_dynamics(build(dp, rule),
+    clip =
+        r"^nfa_feedback_speed = :measured cannot read a signal that consumption_clip = :capacity damps one way, where nfa_spending_entry = :signal; set nfa_spending_entry = :budget, nfa_feedback_speed = :import_share, or give the rates$"
+    @test_throws clip run_dynamics(build(dp, rule),
         dynoff(n_periods = 2, nfa_interest = r, nfa_feedback = :consumption,
                nfa_spending_entry = :signal))
     @test_throws r"reads in no region" run_dynamics(build(dp, rule), dynoff(n_periods = 2,
@@ -295,14 +301,14 @@
         nfa_feedback_speed = :import_share, closure = :frozen))
     @test_throws r"resolves to none here" run_dynamics(build(dp, rule),
         dynoff(n_periods = 2, nfa_feedback = :none, nfa_spending_entry = :signal))
-    @test_throws r"unknown nfa_spending_entry" run_dynamics(build(dp, rule),
-        dynoff(n_periods = 2, nfa_spending_entry = :wealth))
+    @test_throws unknown_value(:nfa_spending_entry, :wealth) run_dynamics(
+        build(dp, rule), dynoff(n_periods = 2, nfa_spending_entry = :wealth))
     # a debtor spending a stock above (1 - CONS_FLOOR) of RegionA's consumption is refused
     @test (1 - CONS_FLOOR) * sum(dp.cons0[:, 1]) < 1e6
     @test_throws r"below the rule's floor" run_dynamics(build(dp, rule), dynoff(n_periods = 2,
         nfa_interest = r, nfa0 = [-1e6, 1e6, 0.0], nfa_feedback = :consumption,
         nfa_feedback_speed = 1.0))
-    @test_throws r"one response for either sign" run_montecarlo(dp, rule,
+    @test_throws clip run_montecarlo(dp, rule,
         dynoff(n_periods = 2, nfa_interest = r, nfa_feedback = :consumption,
                nfa_spending_entry = :signal), MCSpec(), 1)
     # the scarred signal's clip carries the sign, refused before a run and a draw, open to the rest
@@ -312,7 +318,8 @@
     @test_throws r"scarred signal" run_montecarlo(dp, rule, dynoff(; sc...), MCSpec(), 1)
     @test nrow(run_dynamics(build(dp, rule), dynoff(; sc...,
         nfa_feedback_speed = :import_share)).agg) == 2
-    @test nrow(run_dynamics(build(dp, rule), dynoff(; sc..., consumption_clip = :floor_only)).agg) == 2
+    @test nrow(run_dynamics(build(dp, rule),
+                            dynoff(; sc..., consumption_clip = :floor_only)).agg) == 2
     function mirror(; kw...)
         x = 1e-3 .* d2.bhi_r
         P, M = (reshape(run_cached(build(d2, ruleopts()), DynOptions(; n_periods = 20,
@@ -376,7 +383,8 @@
     end
     @test_throws r"measures neither" run_montecarlo(d2m, o2, DynOptions(n_periods = 2),
                                                     MCSpec(measure = :draw), 1)
-    @test_throws r"unknown measure" run_montecarlo(d2m, o2, dm, MCSpec(measure = :never), 1)
+    @test_throws unknown_value(:measure, :never) run_montecarlo(d2m, o2, dm,
+        MCSpec(measure = :never), 1)
     lend = ModelOptions(trade = :mrio, public_agents = :regional,
                         external = ExternalClosure(scope = :regional, target = :benchmark))
     @test nfa_feedback_of(lend, DynOptions(nfa_interest = r, nfa_feedback = :auto)) === :none
@@ -385,8 +393,8 @@
         dynoff(n_periods = 2, nfa_feedback_speed = 0.1))
     @test_throws r"nfa_feedback = :none does not build" run_dynamics(build(dp, open_),
         dynoff(n_periods = 2, nfa_feedback_speed = :import_share))
-    @test_throws r"unknown nfa_feedback" run_dynamics(build(dp, open_),
-        dynoff(n_periods = 2, nfa_feedback = :wealth))
+    @test_throws unknown_value(:nfa_feedback, :wealth) run_dynamics(
+        build(dp, open_), dynoff(n_periods = 2, nfa_feedback = :wealth))
     # under capital accumulation the prior form's fit reads the capital mode with the stock
     go(o, T, phil = pulse; kw...) = (mm = build(dp, o); (mm, run_cached(mm, DynOptions(;
         n_periods = T, capital_accum = true, phil, report_detail = :extended, nfa_interest = r,

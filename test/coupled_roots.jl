@@ -70,9 +70,9 @@ end
     qs, qr = (upto(_with(dl; n_periods = 8, carbon_price = z, nfa_rate_update = u), 8)
               for u in (:state, :regime))
     @test all(isnan, qs.stat.nfa_departure) && isequal(qs.reg, qr.reg) && isequal(qs.agg, qr.agg)
-    # the prior form reads at 4 and takes one chord step, matching the committed run (solver precision)
+    # the prior form reads at 4 and takes one chord step, like the committed run: 6.3e-11 off
     cr = upto(_with(dl; nfa_rate_update = :regime), 10)
-    @test isapprox(cr.reg.nfa[end], 788078.6109317094; rtol = 1e-6) &&
+    @test isapprox(cr.reg.nfa[end], 788078.6109317094; rtol = 1e-10) &&
           "nfa_steps" ∉ names(cr.stat)
     steep(k) = _start_run(build(dp, pcc), _with(dl; n_periods = 5);
         measured = merge(m, (; fit = merge(m.fit, (; slope = k * m.fit.slope)))))
@@ -84,10 +84,99 @@ end
     @test cw.stat.nfa_steps[4] == 2 && abs(cw.stat.nfa_residual[4]) < abs(cw.stat.nfa_departure[4])
     # a millionfold slope moves the root within its errors, so the reading ends held with a warning
     cw = steep(1e6)
-    @test_logs (:warn, r"^period 4: the foreign rate read again leaves its own root .* outside the reading's error") foreach(
-        t -> _period!(cw, t), 1:4)
+    @test_logs((:warn,
+                r"^period 4: the foreign rate read again leaves its own root \S+ from the target after 2 steps, outside the reading's error \S+$"),
+               foreach(t -> _period!(cw, t), 1:4))
     @test cw.stat.nfa_steps[4] == 2 && cw.stat.nfa_residual[4] == cw.stat.nfa_departure[4] &&
           maximum(cw.nfamu) == cw.stat.nfa_rate[4]
+    # the reading at 4 read again, at a cap or on a fit whose target one of its bounds decides
+    inf = Test.Logging.Info
+    function at4(mx; cap = NFA_READ_MAX_STEPS, bounds = false)
+        dc = _start_run(build(dp, pcc), _with(dl; n_periods = 6, report_detail = :extended);
+                        measured = mx, bounds)
+        foreach(t -> _period!(dc, t), 1:3)
+        dc.nfa_update[] = false
+        _period!(dc, 4)
+        dc.nfa_update[] = true
+        lw, _ = Test.collect_test_logs(() -> _nfa_reread!(dc, 4; cap); min_level = inf)
+        return dc, lw
+    end
+    claim(dc) = _status_claim(dc.stat, :nfa_residual, dl, 3)
+    on(tg) = merge(m, (; fit = merge(m.fit, (; target = tg))))
+    # capped at one step the root sits 1.7e-5 off, 68 errors, where the second step meets it
+    c1, lw = at4(m; cap = 1)
+    capped =
+        r"^period 4: the foreign rate read again stopped at its cap of 1 step, its own root \S+ from the target, outside the reading's error \S+; raise nfa_read_max_steps in the parameters file$"
+    check_logs(lw, capped; allow = AUTO_EMISSIONS, min_level = inf)
+    @test c1.stat.nfa_steps[4] == 1 && abs(c1.stat.nfa_residual[4]) > c1.stat.nfa_tol[4] &&
+          claim(c1) > 1
+    # at a cap of two the last step meets the root: the cap neither warns nor fails the claim
+    c2, lw = at4(m; cap = 2)
+    check_logs(lw; allow = AUTO_EMISSIONS, min_level = inf)
+    @test c2.stat.nfa_steps[4] == 2 && claim(c2) <= 1
+    # a target of zero no rate reaches: held at the bound, every region spending its whole stock
+    cu, lw = at4(on(0.0))
+    bound =
+        r"^period 4: the foreign rate read again reaches its bound, RegionA, RegionB, RoW spending the whole stock in a period, with the stock's own root \S+ against the target 0\.0; set a slower nfa_target_speed, or give the rates$"
+    check_logs(lw, bound; allow = AUTO_EMISSIONS, min_level = inf)
+    @test maximum(cu.nfamu) == 1 / maximum(m.fit.w) && claim(cu) > 1
+    # a target above the unspent root: held at zero, met with a note, once in the run
+    cl, lw = at4(on(1.05))
+    held =
+        r"^period 4: the foreign rate read again is held at zero, where the stock's own root \S+ is already below the target 1\.05; the target counts as met$"
+    check_logs(lw, (:info, held); allow = AUTO_EMISSIONS, min_level = inf)
+    @test all(iszero, cl.nfamu) && cl.stat.nfa_residual[4] == 0 && claim(cl) == 0
+    x = cl.nfa ./ cl.xsc
+    again() = first(Test.collect_test_logs(() -> _nfa_read!(cl, 4, cl.nfa_fit[], x, zero(x));
+                                           min_level = inf))
+    check_logs(again(); allow = AUTO_EMISSIONS, min_level = inf)
+    cl.nfa_low[] = false
+    check_logs(again(), (:info, held); allow = AUTO_EMISSIONS, min_level = inf)
+    @test all(iszero, cl.nfamu)
+    # period 5's record on the rate read at 4: each region's flag, and its root's distance
+    function rec5(tg)
+        dc, _ = at4(on(tg); bounds = true)
+        q, x = dc.nfa_root[], maximum(dc.nfamu)
+        _period!(dc, 5)
+        sl = metadata(dc.onbound, "slack")
+        r5(v) = filter(x -> x.period == 5 && startswith(x.variable, "clip:nfa_rate"), v)
+        return dc, q, x, r5(dc.onbound), r5(sl)
+    end
+    top = argmax(m.fit.w)
+    for (tg, side) in ((m.fit.target, nothing), (0.0, :upper), (1.05, :lower))
+        dc, q, x, fl, sl = rec5(tg)
+        @test nrow(sl) == length(dp.regions) && metadata(dc.onbound, "nfa_root")[5] == q
+        d = sl.slack[findfirst(==("clip:nfa_rate[$(dp.regions[top])]"), sl.variable)]
+        if side === nothing
+            # met inside: the root is the rate, its distance positive, no flag
+            @test q == x && 0 < q < 1 && d == min(q, 1 - q) && nrow(fl) == 0
+        else
+            # held at a bound: the secant's root beyond it, its distance negative on that side
+            @test d < 0 && sl.bound[findfirst(==("clip:nfa_rate[$(dp.regions[top])]"),
+                                              sl.variable)] === side
+            @test side === :upper ? q > 1 && d == 1 - q : q < 0 && d == q
+            @test "clip:nfa_rate[$(dp.regions[top])]" in fl.variable
+        end
+    end
+    # on a path the bounds decide alike: the rate read by hand on the measured lags' companion
+    comp = _nfa_lags(build(dp, pcc), dl).companion
+    onpath(tg) = Test.collect_test_logs(; min_level = inf) do
+        _rate_on_path(build(dp, pcc), _with(dl; n_periods = 12), m.nfa, on(tg).fit, comp)
+    end
+    lw, (mu, g) = onpath(1.05)
+    pheld =
+        r"^the foreign rate on its path is zero, where the stocks' roots average \S+, already below the target 1\.05; the target counts as met$"
+    check_logs(lw, (:info, pheld); allow = AUTO_EMISSIONS, min_level = inf)
+    @test all(iszero, mu) && !g.settled
+    lw, (mu, g) = onpath(0.0)
+    pbound =
+        r"^the foreign rate on its path reaches its bound, RegionA, RegionB, RoW spending the whole stock in a period, with the stocks' roots averaging \S+ against the target 0\.0; set a slower nfa_target_speed, or give the rates$"
+    check_logs(lw, pbound; allow = AUTO_EMISSIONS, min_level = inf)
+    @test mu == (1 / maximum(m.fit.w)) .* m.fit.w && g.rerr > 0.4
+    # a run at that rate reads it again at 4 on its path, held at the bound, and fails its claim
+    cp, lw = at4(merge(m, (; nfa = mu, fit = g)))
+    check_logs(lw, bound; allow = AUTO_EMISSIONS, min_level = inf)
+    @test cp.stat.nfa_steps[4] == 0 && claim(cp) > 1
     # the held rate is the committed run's, bit for bit
     paid = ModelOptions(public_agents = :regional, nfa_interest_incidence = :paid)
     y8 = DynOptions(n_periods = 14, nfa_rate_update = :benchmark, nfa_interest = 0.02,

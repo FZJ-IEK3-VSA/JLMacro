@@ -43,6 +43,37 @@
     build(dm, mpeg([0.0, 0.1, 0.1]))
     @test_throws Refusal build(dm, mpeg([0.0, 0.0, 0.1]))
     @test_throws Refusal build(dm, mpeg([0.0, 0.1, 0.0]))
+    # measured: a zero singular value, the split of foreign saving between the pegged regions
+    fx(beta, ext; cm = :national) = build(dm, ModelOptions(capital_market = cm, external = ext,
+                                                           labour = LabourClosure(beta = beta)))
+    why(f) = (try f(); "" catch e; e isa Refusal ? e.msg : rethrow() end)
+    pegs = "with a fixed wage in RegionA, RegionB and one national rental under capital_market \
+        = :national, those regions price their goods at unit cost wherever demand falls, " *
+        "so the price-index pegs of their foreign-savings levers have nothing to steer and the \
+        split of foreign saving between them is undetermined; " * "set capital_market = \
+        :regional (or :sectoral, :cet), or a wage curve (a positive beta) in one of them"
+    @test why(() -> build(dm, ModelOptions(capital_market = :national,
+        labour = fixed_nominal_wage(), external = fixed_real_exchange(scope = :regional)))) ==
+          pegs
+    @test why(() -> fx(0.0, fixed_foreign_savings(scope = :regional))) ==
+          replace(pegs, "), or a" => "), a") * ", or external scope = :auto to fix foreign \
+          saving nationally"
+    @test why(() -> fx([0.0, 0.0, 0.1], fixed_real_exchange(scope = :regional))) == pegs
+    # a wage curve in one pegged region, another capital market or a lending target builds
+    fx([0.0, 0.1, 0.0], fixed_real_exchange(scope = :regional))
+    fx(0.0, fixed_real_exchange(scope = :regional); cm = :cet)
+    build(dm, ModelOptions(public_agents = :regional, capital_market = :national,
+        labour = fixed_real_wage(),
+        external = fixed_real_exchange(scope = :regional, target = :benchmark)))
+    # a live external account prices one national lever, determinate with every wage fixed
+    dx = load_data(datadir("small_open_island"))
+    xfw(sc) = ModelOptions(capital_market = :national, labour = fixed_real_wage(),
+                           external = fixed_real_exchange(scope = sc))
+    @test why(() -> build(dx, xfw(:regional))) == replace(pegs, "RegionA, RegionB" =>
+          "RegionA, RegionB, RoW", "one of them" => "all of them but one", "), or a" =>
+          "), a") * ", or external scope = :auto to peg the index with one national lever"
+    @test all(==("LOCALLY_SOLVED"),
+              run_dynamics(build(dx, xfw(:auto)), dynoff(n_periods = 2)).status.status)
     # where no peg is built the numeraire is unread, so it is refused rather than ignored
     @test_throws Refusal build(dm, ModelOptions(trade = :mrio,
         public_agents = :regional, price_anchor = :none,
@@ -145,8 +176,8 @@ end
     @test_throws Refusal build(d2, ModelOptions(export_agents = :nope))
     test_warns(() -> build(load_data(datadir("example_small")),
                            ModelOptions(trade = :mrio, export_agents = :region)),
-               r"^export_agents = :region builds one rest-of-world agent per exporting region, and this closure builds none";
-               allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
+               r"^export_agents = :region builds one rest-of-world agent per exporting region, and this closure builds none"
+               ; allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
 end
 
 @testset "mrio external-account contract" begin
@@ -218,7 +249,8 @@ end
     @test_throws Refusal build(de, opt(EXTERNAL_RESIDUAL; scope = :auto))
 end
 
-@testset "a regional external residual is refused on an MRIO table with no externalised region" begin
+@testset "a regional external residual is refused on an MRIO table \
+          with no externalised region" begin
     @test_throws Refusal build(load_data(datadir("example_small")), ModelOptions(trade = :mrio,
         public_agents = :regional, external = fixed_foreign_savings(scope = :regional,
         target = :benchmark, residual = EXTERNAL_RESIDUAL)))
@@ -226,7 +258,7 @@ end
 
 @testset "the consumer price index carries the direct import leg at its basic price" begin
     for les in (false, true)
-        d = load_data(datadir("small_open"); les)
+        d = les ? les_data(datadir("small_open")) : load_data(datadir("small_open"))
         o = les ? ModelOptions(les = true, armington = :none, labour = fixed_real_wage()) :
             ModelOptions(armington = :none, esub_c = 0.0, labour = fixed_real_wage())
         mm = build(d, o)
@@ -453,7 +485,7 @@ end
     @test leon.agg.imports[2] > 1.01 * base       # Leontief: outlay rises with the price
     @test high < 0.995 * leon.agg.imports[2]      # sigma 2 substitutes away from it
     unit = run_dynamics(build(d, ModelOptions(esub_imp = 1.0)), shk).agg.imports[2]
-    # sigma 1 holds the expenditure share
+    # sigma 1 holds the share, not the outlay, as the leg's cost moves: measured 2.72e-3 apart
     @test isapprox(unit, base; rtol = 3e-3)
     @test high < unit < leon.agg.imports[2]
     rc = run_dynamics(build(d, ModelOptions(armington = :cell, production = :ces,
@@ -649,8 +681,33 @@ end
     @test_throws Refusal build(de, ModelOptions(esub_xr = [2.0, 2.0, 2.0]))
     test_warns(() -> build(load_data(datadir("example_small")),
                            ModelOptions(trade = :mrio, export_nesting = :region)),
-               r"^export_nesting = :region nests the rest-of-world agent's goods, and this closure builds no such agent";
-               allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
+               r"^export_nesting = :region nests the rest-of-world agent's goods, and this closure builds no such agent"
+               ; allow = (LOAD_NOTES..., AUTO_EMISSIONS...))
+end
+
+@testset "an export nest whose demand ends shuts at zero, continuous with a sliver of it" begin
+    d = load_data(datadir("small_open"))
+    a = d.regions[1]
+    mm = build(d, ModelOptions(export_nesting = :region))
+    # the export income lost, the region's capital income no longer covers its saved funds
+    fund =
+        r"^period 3: the funds RegionA saves apart \(\S+\) exceed its owned capital income \(\S+\), so its other income pays for them; depreciation_fund = :benchmark holds the fund at replacement cost, and :rental scales it with capital income$"
+    go(w) = (reset_model!(mm); test_warns(() -> run_dynamics(mm, dynoff(n_periods = 3,
+        report_detail = :extended, sector_accounts = true,
+        export_demand = (r, t) -> t >= 2 && r == a ? w : 1.0)), fund))
+    rs = go(1e-6)
+    xs = value(mm.m[:XA][a])
+    rz = go(0.0)
+    @test nrow(rs.agg) == nrow(rz.agg) == 3
+    # measured 5.6e-6 against an exact zero, which the near-zero rows report
+    @test 0 < xs < 1e-5 && value(mm.m[:XA][a]) == 0
+    @test "XA[$a]" in first.(_zero_rows(mm.m))
+    # measured 1.7e-6 apart; every reported number finite
+    @test isapprox(rz.regional.gdp, rs.regional.gdp; rtol = 1e-5)
+    @test isapprox(rz.sectoral.output, rs.sectoral.output; rtol = 1e-5)
+    for f in (rz.agg, rz.regional, rz.sectoral), c in eachcol(f)
+        eltype(c) <: Real && @test all(isfinite, c)
+    end
 end
 
 @testset "the parameter continuation carries a large world-price step" begin
@@ -667,7 +724,8 @@ end
         set_start_value.(xs, v0)
         @test _solve!(mm.m, PeriodStat()) == LOCALLY_SOLVED
         @test maximum(abs.(value.(xs) .- v0) ./ max.(abs.(v0), 1.0)) < 1e-8
-        rn = @test_logs (:warn, r"^period 2: [A-Z_]+; trajectory truncated at period 1$") run_dynamics(
+        rn = @test_logs (:warn,
+                         r"^period 2: [A-Z_]+; trajectory truncated at period 1$") run_dynamics(
             build(d, mo), pw(1.2))
         @test nrow(rn.agg) < 3
         # separate builds differ in the last bits, so the frames agree to solver precision
@@ -680,8 +738,8 @@ end
                       for c in names(a[k]) if eltype(a[k][!, c]) <: Real)
         end
     end
-    @test_throws r"unknown solve_continuation" run_dynamics(build(d, ModelOptions()),
-        dynoff(n_periods = 2, solve_continuation = :drivers))
+    @test_throws unknown_value(:solve_continuation, :drivers) run_dynamics(
+        build(d, ModelOptions()), dynoff(n_periods = 2, solve_continuation = :drivers))
 end
 
 @testset "the steer meets its gap against the twin within the period" begin
@@ -719,10 +777,10 @@ end
                     nfa_feedback_speed = 1.0, debt_interest = 0.02, debt_feedback = :path)
     dt = _start_run(build(dp, rl), yt; measured = cached_measurement(build(dp, rl), yt))
     dt.steer_twin[].nfa .= [-1e6, 1e6, 0.0]
-    @test_throws ErrorException("period 2: the spending out of the foreign stock and the \
-        interest on the stocks take RegionA's consumption target below the rule's floor; give a \
-        lower nfa_feedback_speed or set nfa_feedback = :none; lower debt_interest, \
-        nfa_interest or the opening stocks") foreach(t -> _period!(dt, t), 1:4)
+    @test_throws RunStop("period 2: the spending out of the foreign stock and the interest \
+        on the stocks take RegionA's consumption target below the rule's floor; lower \
+        nfa_feedback_speed; lower the interest or opening stocks") foreach(t -> _period!(dt, t),
+                                                                              1:4)
     # a twin that does not solve truncates the run, its status on the period's row
     yu = dy((s, t) -> t >= 2 ? 1.1 : 1.0)
     for t0 in (2, 1)
@@ -731,7 +789,8 @@ end
         tw = dc.steer_twin[]
         set_attribute(jump_model(tw.M), "major_iteration_limit", 0)
         t0 == 1 && _displace_starts!(tw.M)
-        twin = Regex("^period $t0: the steer's unsteered twin, against which its gap is read, does not solve")
+        twin = Regex("^period $t0: the steer's unsteered twin, \
+                      against which its gap is read, does not solve")
         cont = t0 == 2 ? (r"^period 2: the parameter continuation reached ",) : ()
         ok = test_warns(() -> _period!(dc, t0), twin, cont...)
         @test !ok && nrow(dc.agg) == 1 && nrow(dc.stat) == t0
@@ -742,4 +801,142 @@ end
     # a measurement given without the steer's return, for a run that steers, is refused
     @test_throws r"carries no steer return" run_dynamics(build(dp, rl), yt;
         measured = (; cached_measurement(build(dp, rl), yt).nfa, steer = nothing))
+end
+
+@testset "the household's foreign-savings lever, an extended regional column" begin
+    d = load_data(datadir("example_small"))
+    cp = 0.5 * 0.25 / maximum(d.co2 ./ d.x0)
+    ok = (LOAD_NOTES..., AUTO_EMISSIONS...)
+    function reg(o; kw...)
+        dy = dynoff(; n_periods = 3, carbon_price = (s, t) -> t >= 2 ? cp : 0.0, kw...)
+        return test_warns(() -> run_dynamics(build(d, o), dy); allow = ok).regional
+    end
+    peg(scope) = ModelOptions(baseline_scale = true, carbon = :tax,
+                              external = fixed_foreign_savings(; scope))
+    # per region the lever is income less spending less saving: measured 1.5e-16 of spending
+    g = reg(peg(:regional); report_detail = :extended)
+    f = g.foreign_savings
+    @test maximum(abs, g.income .- g.consumption .- g.savings .+ f) <=
+          1e-15 * maximum(abs, g.consumption)
+    # the levers move from period 2, RegionA -960347 over its price, and at prices sum to zero
+    nom = reshape(f .* g.consumer_price, length(d.regions), :)
+    @test all(iszero, nom[:, 1]) && all(>(1e5), abs.(nom[:, 2:end]))
+    @test all(abs(sum(c)) <= 1e-15 * maximum(abs, c) for c in eachcol(nom))
+    # the national lever is RoW's endowment, none of a household's; with no peg there is none
+    @test all(iszero, reg(peg(:auto); report_detail = :extended).foreign_savings)
+    @test all(iszero, reg(ModelOptions(carbon = :tax); report_detail = :extended).foreign_savings)
+    @test "foreign_savings" ∉ names(reg(peg(:regional)))
+end
+
+@testset "the lever's incidence: each part lands on its budget, the peg holds" begin
+    d = load_data(datadir("example_small"))
+    cp = 0.25 * 0.25 / maximum(d.co2 ./ d.x0)
+    Rg = d.regions
+    pb = public_budgets(d, ModelOptions(public_agents = :regional))
+    ib = pb.i .- pb.di
+    for inc in (:investment, 0.5, :absorption)
+        o = ModelOptions(public_agents = :regional, baseline_scale = true, carbon = :tax,
+                         external = fixed_foreign_savings(scope = :regional, incidence = inc))
+        mm = build(d, o)
+        th = lever_shares(d, mm.opts)
+        @test th == (inc === :investment ? ones(3) : inc === :absorption ?
+                     ib ./ (d.c0_r .+ ib) : fill(0.5, 3))
+        r = test_warns(() -> run_dynamics(mm, dynoff(n_periods = 3, report_detail = :extended,
+                           carbon_price = (s, t) -> t >= 2 ? cp : 0.0)))
+        M = mm.m
+        fs = [x == Rg[end] ? -sum(value(M[:FSAV][y]) for y in Rg[1:(end - 1)]) :
+              value(M[:FSAV][x]) for x in Rg]
+        # RegionA gives up 300000 (all on investment) to 373000 (absorption) of 424000 at home
+        @test all(<(-2.9e5), fs[1:1]) && fs[3] > 4e5
+        # household = CBUD + its part, investor = IBUD + its part: measured 1.1e-14 of the lever
+        for (i, x) in enumerate(Rg)
+            @test abs(value(M[:HH][x]) - value(M[:CBUD][x]) - (1 - th[i]) * fs[i]) <=
+                  1e-13 * abs(fs[i])
+            @test abs(value(M[:INVEST][x]) - value(M[:IBUD][x]) - th[i] * fs[i]) <=
+                  1e-13 * abs(fs[i])
+        end
+        g = r.regional[r.regional.period .== 3, :]
+        pc, pinv = g.consumer_price, [value(M[:PINV][x]) for x in Rg]
+        # the residual's own index pegs the others': spread 1.0e-15
+        @test maximum(g.cpi) - minimum(g.cpi) <= 1e-14
+        # the household's identity carries its part alone: 1.6e-16 of consumption
+        @test maximum(abs, g.income .- g.consumption .- g.savings .+ (1 .- th) .* fs ./ pc) <=
+              1e-15 * maximum(g.consumption)
+        # each part at the price of what it buys; investment at PINV is the investor's budget
+        @test g.foreign_savings == (1 .- th) .* fs ./ pc .+ th .* fs ./ pinv
+        @test maximum(abs, g.investment .* pinv .- [value(M[:INVEST][x]) for x in Rg]) <=
+              1e-13 * maximum(abs, g.investment .* pinv)
+    end
+end
+
+@testset "the lever's incidence: refusals, and the household's given explicitly" begin
+    d = load_data(datadir("example_small"))
+    ffs(; kw...) = fixed_foreign_savings(; scope = :regional, kw...)
+    REGP = (public_agents = :regional,)
+    msg(o) = (try build(d, o); "" catch e; e isa Refusal ? e.msg : rethrow() end)
+    @test msg(ModelOptions(; REGP..., external = ffs(incidence = 1.5))) == "external \
+        incidence = 1.5 is the share of each region's foreign-savings lever its investor \
+        spends; give a number in [0, 1]"
+    @test msg(ModelOptions(; REGP..., external = ffs(incidence = :nope))) ==
+          "unknown external_incidence :nope; pick from :household, :investment, :absorption"
+    @test msg(ModelOptions(; REGP..., external = fixed_foreign_savings(incidence = 1.0))) ==
+          "external incidence = 1.0 puts a share of the lever on investment, which needs a \
+          per-region lever; set external scope = :regional, or drop it"
+    @test msg(ModelOptions(; REGP..., investment = :saving,
+                           external = ffs(incidence = 0.5))) == "external incidence = 0.5 \
+          puts a share of the lever on investment, which needs a per-region lever; set \
+          investment = :budget and external scope = :regional, or drop it"
+    # measured: one investor stalls the continuation at period 2 under either balance
+    for ext in (ffs(incidence = :absorption),
+                fixed_real_exchange(scope = :regional, incidence = :absorption))
+        @test msg(ModelOptions(external = ext)) == "external incidence = :absorption puts each \
+            region's lever on its own investor, and public_agents = :national builds one for \
+            all; set public_agents = :regional"
+    end
+    # measured: the stock's scale reaches zero at period 2 under either stock rule
+    @test msg(ModelOptions(; REGP..., capital_supply = :return,
+                           external = ffs(incidence = :investment))) == "external \
+    incidence = :investment adds the lever to investment, which return_investment = \
+    :steady_state sets from the stock, offsetting it; set incidence = :household or \
+    return_investment = :rule"
+    @test msg(ModelOptions(; REGP..., capital_market = :regional,
+                           return_investment = :replacement,
+                           external = ffs(incidence = 0.25))) == "external incidence = 0.25 \
+        adds the lever to investment, which return_investment = :replacement sets from the \
+        stock, offsetting it; set incidence = :household or drop return_investment"
+    @test msg(ModelOptions(; REGP..., external = ffs(financing = :equity))) == "external \
+        financing = :equity sets who owns what the investor's part of the lever buys, and \
+        incidence = :household gives the investor none; drop it"
+    @test msg(ModelOptions(; REGP..., external = ffs(incidence = 1.0, financing = :nope))) ==
+          "unknown external_financing :nope; pick from :debt, :equity"
+    # a solved return with investment by rule takes the lever: budget plus lever, peg held
+    mk = build(d, ModelOptions(; REGP..., capital_supply = :return, return_investment = :rule,
+                               baseline_scale = true, carbon = :tax,
+                               external = ffs(incidence = :investment)))
+    cp = 0.25 * 0.25 / maximum(d.co2 ./ d.x0)
+    rk = run_dynamics(mk, dynoff(n_periods = 3, carbon_price = (s, t) -> t >= 2 ? cp : 0.0))
+    @test nrow(rk.agg) == 3
+    fa = value(mk.m[:FSAV]["RegionA"])
+    @test fa < -1e5 && abs(value(mk.m[:INVEST]["RegionA"]) - value(mk.m[:IBUD]["RegionA"]) -
+                           fa) <= 1e-13 * abs(fa)
+    # the household's incidence, named or as the number zero, is the default bit for bit
+    run(inc) = run_dynamics(build(d, ModelOptions(; REGP..., carbon = :tax,
+        external = inc === nothing ? ffs() : ffs(incidence = inc))), dynoff(n_periods = 3,
+        report_detail = :extended, carbon_price = (s, t) -> t >= 2 ? cp : 0.0))
+    r0 = run(nothing)
+    for inc in (:household, 0.0)
+        ri = run(inc)
+        @test all(isequal(getfield(r0, k), getfield(ri, k)) for k in propertynames(r0))
+    end
+    # a share given as any real number is that number; NaN is none
+    @test ExternalClosure(incidence = 1).incidence === 1.0
+    @test fixed_real_exchange(incidence = 0).incidence === 0.0
+    @test fixed_foreign_savings(incidence = 1 // 2).incidence === 0.5
+    for (a, b) in ((1, :investment), (0, :household), (1 // 2, 0.5))
+        ra, rb = run(a), run(b)
+        @test all(isequal(getfield(ra, k), getfield(rb, k)) for k in propertynames(rb))
+    end
+    @test msg(ModelOptions(; REGP..., external = ffs(incidence = NaN))) == "external \
+        incidence = NaN is the share of each region's foreign-savings lever its investor \
+        spends; give a number in [0, 1]"
 end

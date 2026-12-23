@@ -11,6 +11,10 @@ cons_shock(d; T = 4, kw...) = dynoff(n_periods = T,
 
 build(d, opts) = (mm = build_model(d, opts); set_silent(mm.m); mm)
 
+"The refusal of value `v` for option `opt`, its list read from `OPTION_VALUES`."
+unknown_value(opt, v) =
+    Refusal("unknown $opt $(repr(v)); pick from $(join(repr.(OPTION_VALUES[opt]), ", "))")
+
 const LOG_LEVELS = Dict(:info => Test.Logging.Info, :warn => Test.Logging.Warn,
                         :error => Test.Logging.Error)
 _log_pattern(p::Regex) = (Test.Logging.Warn, p)
@@ -38,19 +42,87 @@ function test_warns(f, required...; allow = (), min_level = Test.Logging.Warn)
 end
 
 # a run's notice that a region's funds outrun its owned capital income
-const FUNDS_NOTE = r"^period \d+: the funds \S+ saves apart \([-\d.e+]+\) exceed its owned capital income \([-\d.e+]+\), so its other income pays for them(; depreciation_fund = :\w+ holds the depreciation fund at replacement cost whatever the capital earns, and depreciation_fund = :rental scales it with capital income)?$"
-const AUTO_EMISSIONS = (r"^household_emissions = :auto: fuel is under half of the household's purchases",
-                        r"^household_emissions = :auto: this dataset carries no household CO2 by row")
-const LOAD_NOTES = (r"^fuel carbon exceeds measured CO2 in \d+ sectors, rescaled",
-                    r"^the consumer-tax take of RoW is scaled up from a partial base by ",
-                    r"^the consumption tax on household sales exceeds factor income in \d+ sector\(s\) at the column rates",
-                    r"^production income is below the consumption floor in ",
-                    r"^\d+ of \d+ sectors with intermediate inputs have no essential input")
+const FUNDS_NOTE =
+    r"^period \d+: the funds \S+ saves apart \([-\d.e+]+\) exceed its owned capital income \([-\d.e+]+\), so its other income pays for them(; depreciation_fund = :\w+ holds the fund at replacement cost, and :rental scales it with capital income)?$"
+# the notices on loading the shipped tables, each pattern the whole message
+const HH_FUEL_MINORITY =
+    r"^household_emissions = :auto: fuel is under half of the household's purchases of the goods carrying its CO2 in .+, so household emissions follow total consumption$"
+const HH_NO_ROW_CO2 =
+    r"^household_emissions = :auto: this dataset carries no household CO2 by row; household emissions follow total consumption$"
+const AUTO_EMISSIONS = (HH_FUEL_MINORITY, HH_NO_ROW_CO2)
+const FUEL_RESCALED =
+    r"^fuel carbon exceeds measured CO2 in \d+ sectors, rescaled; the worst are .+$"
+const NO_ESSENTIAL =
+    r"^\d+ of \d+ sectors with intermediate inputs have no essential input, [\d.]+ per cent of gross output$"
+const BELOW_FLOOR =
+    r"^production income is below the consumption floor in .+, so it (dissaves its consumption tax( and every import| and its imports from outside the system)?|saves nothing) there$"
+const RESPREAD_COLUMN =
+    r"^the consumption tax on household sales exceeds factor income in \d+ sector\(s\) at the column rates, e\.g\. .+; it is re-spread within each buyer's column, and the sellers it caps keep no factor income$"
+const SHED_NO_ACCOUNTS =
+    r"^tax_shed = :accounts: no total-economy accounts for RoW, so its factors shed in proportion there; give tot_gross_os and tot_comp to split it$"
+const NO_CFC0 =
+    r"^no cfc0 in this table: net product equals gross where capital consumption reads it, and depreciation = :data, capital_base = :cfc and a depreciation fund are unavailable; give cfc0 by sector$"
+const LOAD_NOTES = (FUEL_RESCALED,
+                    r"^the consumer-tax take of RoW is scaled up from a partial base by [\d.]+$",
+                    RESPREAD_COLUMN, BELOW_FLOOR, NO_ESSENTIAL,
+                    (:info, SHED_NO_ACCOUNTS), (:info, NO_CFC0))
 const ACCOUNT_NOTES = (LOAD_NOTES...,
-                       r"^profit_income = :accounts(_level)?: no usable sector accounts for RoW;")
+    r"^profit_income = :accounts(_level)?: no usable sector accounts for RoW; using net operating surplus$")
+
+# the rule saves all of a change in income, which the pool reinvests over its benchmark saving
+const POOL_ROOT_LOOP = "^household = :rule saves all of a change in the period's income, so \
+    the keynesian pool's saving sets next period's investment, " * "whose income it saves \
+    again: the loop's root, measured on copies of the model at the benchmark or the marked \
+    baseline the run departs from, is " * "([\\d.]+) within [\\d.e-]+( read from period \\d+ \
+    under .+)?, not below one, so a departure grows by it each period; "
+const POOL_ROOT_REFUSAL = Regex(POOL_ROOT_LOOP * "the root is under one only where the pool's \
+    benchmark saving exceeds the share " * "of an investment change its members' income \
+    keeps; set investment_closure = :fixed or :returns, " * "household = :propensity, or \
+    unstable_pool = :warn to run it\$")
+const POOL_ROOT_WARN = Regex(POOL_ROOT_LOOP * "a 1% departure doubles in [\\d.]+ periods, \
+    and unstable_pool = :warn runs it\$")
+# the loop left unread where the paths floor its investment target within too few periods
+const POOL_ROOT_UNREAD = "^household = :rule saves all of a change in the period's income, so \
+    the keynesian pool's saving sets next period's investment, " * "whose income it saves \
+    again: the loop's root is not measured: on copies of the model at the benchmark or the \
+    marked baseline the run departs from, " * "a pool's investment target floors at zero \
+    after \\d+ periods( read from period \\d+ under .+)? at a probe of [\\d.e-]+ of the pool's \
+    saving, too few to read its modes; "
+const POOL_ROOT_UNREAD_REFUSAL = Regex(POOL_ROOT_UNREAD * "set investment_closure = :fixed or \
+    :returns, household = :propensity, or unstable_pool = :warn to run it unchecked\$")
+const POOL_ROOT_UNREAD_WARN = Regex(POOL_ROOT_UNREAD * "unstable_pool = :warn runs it \
+    unchecked\$")
+
+# goods no eta_table entry matches, whose income elasticity is then 1
+const LES_UNMATCHED =
+    r"^les: no eta_table entry matches \d+ of \d+ goods \(.+\), so their income elasticity is 1\.0; pass eta_table keyed on their labels$"
+"`load_data(path; les = true, kw...)`, its notice of the goods eta_table misses asserted."
+les_data(path; kw...) = test_warns(() -> load_data(path; les = true, kw...), LES_UNMATCHED;
+                                   allow = LOAD_NOTES)
 
 # the Muellbauer rule, for tests of its own mechanisms or of levels set under it
 ruleopts(; kw...) = ModelOptions(; household = :rule, kw...)
+
+"Growth of the pool's investment scale over periods from:from+n-1, its saving moved by δ at one."
+function pool_growth(mm, dyn, n; δ = 1e-6, from = 2)
+    dy = DynOptions(; _unshocked(dyn)..., n_periods = from + n - 1,
+                    investment_scale_growth_cap = nothing)
+    cs = _copies(mm, [dy, dy])
+    p = only(findall(cs[1].pool_live))
+    foreach(c -> _period!(c, 1), cs)
+    c = cs[2]
+    for ri in 1:c.R
+        c.pool_of(ri) == p && (c.inv_regional || c.member[ri]) && (c.sav_r[c.Rg[ri]] *= 1 + δ)
+    end
+    dv = map(2:(from + n - 1)) do t
+        foreach(c -> _period!(c, t), cs)
+        cs[2].inv_scale[p] - cs[1].inv_scale[p]
+    end[(from - 1):end]
+    # the ratios' Aitken limit, past the decaying mode
+    r = dv[2:end] ./ dv[1:(end - 1)]
+    a, b = r[end] - r[end - 1], r[end - 1] - r[end - 2]
+    return r[end] - a^2 / (a - b)
+end
 # RoW purchases per region at the last solve
 rowx(mm) = (ex = row_exports(mm);
             [sum(value(ex[mm.d.sectors[j]]) for j in sectors_in(mm.d, r)
@@ -128,6 +200,7 @@ function cached_measurement(mm, dyn)
     T = pop!(key, :n_periods)
     # settings the measurements set for themselves
     key[:report_detail], key[:debt0] = DynOptions().report_detail, 0.0
+    key[:sector_accounts], key[:energy_goods] = false, nothing
     key[:debt_feedback] = debt_feedback_of(mm.opts, dyn)
     _nfa_measured(mm.opts, dyn) || (key[:debt_interest] = 0.0)
     _steer_measured(mm.opts, dyn) || (key[:nfa0] = 0.0)
@@ -228,4 +301,16 @@ function capital_root(d, mo; phil = (s, t) -> t == 3 ? 1.02 : 1.0, T = 40, kw...
                                                 report_detail = :extended, kw...))
     K = reshape(res.regional.capital, length(d.regions), :)
     return (size(K, 2) < 40 ? NaN : dominant_root(res)), K, res
+end
+
+"Agent H's receipts in the solve on the taxes whose rate reads a carbon price or a free permit."
+function carbon_receipts(M, H)
+    priced = r"\b(ETSP|CTAX|CFUEL|CHHP|FREEP|RFD|FREE)\b"
+    tot = 0.0
+    for S in MPSGE.production_sectors(M), N in MPSGE.taxes(S, H), t in MPSGE.taxes(N)
+        MPSGE.tax_agent(t) == H && occursin(priced, string(MPSGE.tax(t))) || continue
+        tot -= _value(compensated_demand(N; depth = 0) * N.netput_sign * MPSGE.tax(t) *
+                      MPSGE.get_variable(S) * MPSGE.get_variable(MPSGE.commodity(N)))
+    end
+    return tot
 end

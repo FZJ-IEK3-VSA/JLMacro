@@ -46,7 +46,7 @@ end
 end
 
 @testset "per-region LES lifts the armington, incidence and cet restrictions" begin
-    dp = load_data(datadir("example_small"), les = true)
+    dp = les_data(datadir("example_small"))
     n, R = length(dp.sectors), length(dp.regions)
     eps = (r, t) -> (r == "RegionA" && t == 2) ? 0.1 : 0.0
     for o in (ModelOptions(trade = :mrio, les = true, production = :ces,
@@ -148,7 +148,8 @@ end
     mm = build(d, ModelOptions())
     @test_logs (:warn, r"^SIGMA_E sets a KLEMS nest") set_elasticity!(mm,
         :SIGMA_E, 0.5)
-    @test_logs (:warn, r"^SIGMA_HM sets the nest of the later tiers") scale_elasticity!(mm, :SIGMA_HM, 1.2)
+    @test_logs (:warn, r"^SIGMA_HM sets the nest of the later tiers") scale_elasticity!(
+        mm, :SIGMA_HM, 1.2)
     @test_logs min_level = Test.Logging.Warn set_elasticity!(mm, :ESUB_LINEAR, 5.0)
 end
 
@@ -245,19 +246,21 @@ end
                       opt([:intermediate, :consumption, :government]))
     gov = build(d, opt([:intermediate, :consumption, :government]))
     @test all(isapprox.(run_dynamics(gov, dynoff(n_periods = 1)).agg.gdp, 1.0;
-                        atol = 1e-3))
+                        atol = 1e-9))
     g0 = govforeign(gov)
     reset_model!(gov); run_dynamics(gov, shk)
     @test govforeign(gov) > g0 * 1.001       # RegionA output dearer: gov sources abroad
     base = build(d, opt([:intermediate, :consumption]))
     @test all(isapprox.(run_dynamics(base, dynoff(n_periods = 1)).agg.gdp, 1.0;
-                        atol = 1e-3))
+                        atol = 1e-9))
     n0 = govforeign(base)
     reset_model!(base); run_dynamics(base, shk)
     @test isapprox(govforeign(base), n0; rtol = 1e-9)   # Leontief on PD: frozen at base
     @test_throws Refusal build(d, opt([:nope]))
-    @test_throws Refusal build(d, ModelOptions(trade = :mrio, armington = :region,
-        armington_scope = [:intermediate, :government]))   # needs public_agents = :regional
+    # national agents buy the composites of the regions whose columns they buy in
+    nat = build(d, ModelOptions(trade = :mrio, armington = :region,
+                                armington_scope = [:intermediate, :government]))
+    @test all(isapprox.(run_dynamics(nat, dynoff(n_periods = 1)).agg.gdp, 1.0; atol = 1e-9))
 end
 
 @testset "armington cell nests each buyer's own origins" begin
@@ -369,7 +372,8 @@ end
     rr = run_dynamics(build(d, zero_t),
                       dynoff(n_periods = 3, indexation = :current, tariff = path,
                                  tariff_revenue = :recycle))
-    @test all(isapprox.(rr.agg.government[2:3], 1.0; atol = 5e-3))
+    # measured 1.9e-10
+    @test all(isapprox.(rr.agg.government[2:3], 1.0; atol = 1e-8))
     @test rs.agg.government[3] > rr.agg.government[3] + 5e-4
     @test_throws Refusal run_dynamics(mm0, dynoff(tariff = path))
     @test_throws Refusal build(d, ModelOptions(trade = :mrio, armington = :none,
@@ -395,6 +399,9 @@ end
     @test_throws Refusal build_model(dt, ModelOptions(armington_nesting = :two_level))
     @test_throws Refusal build_model(dt, ModelOptions(esub_arm = :nope))
     @test_throws Refusal build_model(dt, ModelOptions(armington = :nope))
+    @test_throws Refusal("unknown armington_scope entry :exports; pick from :intermediate, \
+        :consumption, :government, :investment, :inventory") build_model(dt,
+        ModelOptions(armington = :cell, armington_scope = [:intermediate, :exports]))
     d = load_data(datadir("example_small"))
     mm = build(d, ModelOptions(trade = :mrio, armington = :auto, armington_nesting = :auto))
     @test (mm.opts.armington, mm.opts.armington_nesting) == (:cell, :two_level)
@@ -426,7 +433,7 @@ end
 @testset "armington :auto replicates under every production form" begin
     for f in ["example_small", "example_big"]
         d = load_data(datadir(f))
-        for p in (:leontief, :leontief_adapted, :ces, :klems)
+        for p in (:leontief, :leontief_adapted, :ces, :linear, :klems)
             mm = build(d, ModelOptions(trade = :mrio, production = p, armington = :auto,
                                        armington_nesting = :auto))
             @test mm.opts.armington == :cell
@@ -607,12 +614,16 @@ end
     @test_throws r"no origin nest" build(_with(d; gov_r = g), ModelOptions(trade = :mrio,
         armington = :cell, armington_scope = [:government],
         tariff = Dict((S[i], "RegionA") => 0.2)))
-    @test_throws r"public_agents = :regional" build(d, ModelOptions(trade = :mrio,
-        armington = :cell, armington_scope = [:intermediate, :inventory]))
+    # the national stock activity nests its netted rows per buying region too
+    mn = build(d, ModelOptions(trade = :mrio, armington = :cell,
+                               armington_scope = [:intermediate, :inventory]))
+    @test maximum(abs.(run_dynamics(mn, dynoff(n_periods = 1)).sectoral.output .- 1)) <= 1e-9
+    qn = leg_matrix(national_legs(mn, :NVA, d.invnt_r), n, R)
+    @test qn ≈ national_cells(d.invnt_r) rtol = 1e-9
 end
 
 @testset "armington cell under les buys consumption-only origin composites" begin
-    dl = load_data(datadir("example_small"), les = true)
+    dl = les_data(datadir("example_small"))
     n, R = length(dl.sectors), length(dl.regions)
     RegionA = findfirst(==("RegionA"), dl.regions)
     mm = build(dl, ModelOptions(trade = :mrio, les = true, armington = :cell,
@@ -632,7 +643,8 @@ end
     run_dynamics(mm, dynoff(n_periods = 2,
         phil = (s, t) -> (t >= 2 && startswith(s, "RegionA:")) ? 0.9 : 1.0))
     _, _, c1 = trade_flows(mm, mm.arm_r, nothing)
-    @test c1[RegionA, RegionA] < c0[RegionA, RegionA] * (1 - 1e-3)      # RegionA households source abroad
+    @test c1[RegionA, RegionA] <
+          c0[RegionA, RegionA] * (1 - 1e-3)      # RegionA households source abroad
 end
 
 @testset "origin substitution refusal keys on production and the closure" begin
@@ -654,6 +666,61 @@ end
     @test_throws r"national_allocation = :value" build(d, o(:ces))
 end
 
+@testset "armington = :region: the national agents buy each buying region's composites, $al" for
+        al in (:quantity, :value)
+    d = load_data(datadir("example_small"))
+    S, n, R = d.sectors, length(d.sectors), length(d.regions)
+    sc = [:intermediate, :consumption, :government, :investment, :inventory]
+    mm = build(d, ModelOptions(; armington = :region, armington_scope = sc,
+                               national_allocation = al))
+    @test maximum(abs.(run_dynamics(mm, dynoff(n_periods = 2)).sectoral.output .- 1)) <= 1e-9
+    # at the benchmark a region's legs sum to the netted cells the agent buys there
+    for (sym, v) in ((:GA, d.gov_r), (:IA, d.inv_r), (:NVA, d.invnt_r))
+        q = leg_matrix(national_legs(mm, sym, v), n, R)
+        @test vec(sum(q, dims = 1)) ≈ vec(sum(national_cells(v), dims = 1)) rtol = 1e-9
+    end
+    reset_model!(mm)
+    run_dynamics(mm, dynoff(n_periods = 2,
+                            phil = (s, t) -> t >= 2 && startswith(s, "RegionA:") ? 0.9 : 1.0))
+    M = mm.m
+    # each origin's leg over the composite's own input of it: one ratio, the agent's share
+    for (sym, v) in ((:GA, d.gov_r), (:IA, d.inv_r), (:NVA, d.invnt_r))
+        legs, a = national_legs(mm, sym, v), M[sym]
+        for id in eachindex(mm.arm_r)
+            ac, c = M[:AC][id], M[:PCARM][id]
+            isempty(MPSGE.netputs(a, c)) && continue
+            is = [i for i in 1:n if !isempty(MPSGE.netputs(ac, M[:PD][S[i]]))]
+            q = Dict(i => value(e) for (i, r, e) in legs if r == mm.arm_r[id])
+            k = [q[i] / (cd_in(ac, M[:PD][S[i]]) * value(ac)) for i in is]
+            @test maximum(abs.(k ./ k[1] .- 1)) <= 1e-12
+            @test k[1] ≈ cd_in(a, c) * value(a) / (cd_out(ac, c) * value(ac)) rtol = 1e-12
+        end
+    end
+end
+
+@testset "on one region the national agents' origin nests are the regional ones: $arm, $al" for
+        arm in (:cell, :region), al in (:quantity, :value)
+    d = load_data(datadir("small_one_region"))
+    sc = [:intermediate, :consumption, :government, :investment, :inventory]
+    @test national_budgets(d).n > 0
+    dy = dynoff(n_periods = 3, phil = (s, t) -> t >= 2 ? 1.05 : 1.0,
+                epsilon = (r, t) -> t == 3 ? 0.05 : 0.0)
+    o(pa) = ModelOptions(; armington = arm, armington_scope = sc, public_agents = pa,
+                         (pa === :national ? (national_allocation = al,) : (;))...)
+    a, b = (run_dynamics(build(d, o(pa)), dy) for pa in (:national, :regional))
+    @test maximum(abs.(a.sectoral.output .- 1)) > 0.01
+    # the regional frame leaves a national agent's columns empty; every other column agrees
+    for (f, skip) in ((:sectoral, ()), (:agg, ()),
+                      (:regional, ("government", "investment", "inventories")))
+        x, y = getfield(a, f), getfield(b, f)
+        for c in names(y)
+            (c in skip || !(eltype(y[!, c]) <: Real)) && continue
+            @test maximum(abs.(x[!, c] .- y[!, c]); init = 0.0) <=
+                  1e-12 * max(maximum(abs, y[!, c]; init = 0.0), 1.0)
+        end
+    end
+end
+
 @testset "national_allocation = :value buys Cobb-Douglas over per-region blocks" begin
     d = load_data(datadir("example_small"))
     S, n, R = d.sectors, length(d.sectors), length(d.regions)
@@ -664,14 +731,14 @@ end
     for o in (val(), val(trade = :mrio))
         @test mx(run_dynamics(build(d, o), dynoff(n_periods = 2))) <= 1e-9
     end
-    dl = load_data(datadir("example_small"), les = true)
+    dl = les_data(datadir("example_small"))
     @test mx(run_dynamics(build(dl, val(trade = :mrio, les = true)),
                           dynoff(n_periods = 2))) <= 1e-9
     qty(; kw...) = ModelOptions(; national_allocation = :quantity, kw...)
     @test !haskey(MPSGE.object_dict(build(d, qty(trade = :mrio)).m), :ALPHA)
     # regional agents build no pool, so the non-default allocation is refused there
     @test_throws r"drop national_allocation" build(d, qty(public_agents = :regional))
-    @test_throws r"unknown national_allocation" build(d, ModelOptions(
+    @test_throws unknown_value(:national_allocation, :nope) build(d, ModelOptions(
         national_allocation = :nope))
     @test haskey(MPSGE.object_dict(build(d, val(trade = :mrio, esub_g = [0.0, 0.0, 0.9],
                                                 esub_i = [0.5, 0.0, 0.0])).m), :ALPHA)
@@ -752,8 +819,8 @@ end
     reset_model!(mm)
     @test all(value(mm.m[:ALPHA][k, x]) == 1 for k in ("GA", "IA"), x in d.regions)
     r2 = run_dynamics(mm, dynoff(n_periods = 3, phil = de(0.9), block_shares = :lagged))
-    @test_throws r"unknown block_shares" run_dynamics(mm, dynoff(n_periods = 2,
-        block_shares = :nope))
+    @test_throws unknown_value(:block_shares, :nope) run_dynamics(mm,
+        dynoff(n_periods = 2, block_shares = :nope))
     for o in (qty(trade = :mrio), ModelOptions(trade = :mrio, public_agents = :regional))
         @test_throws r"drop block_shares" run_dynamics(build(d, o),
             dynoff(n_periods = 2, block_shares = :lagged))

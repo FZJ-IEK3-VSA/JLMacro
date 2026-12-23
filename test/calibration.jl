@@ -12,25 +12,39 @@ end
 @testset "the example datasets' load notices" begin
     notices(f) = [string(l.message) for l in first(Test.collect_test_logs(f;
                                                        min_level = Test.Logging.Warn))]
-    refinery = join(("$r:Coke oven and petroleum refinery" for r in ("RegionB", "RegionA", "RegionC")), ", ")
+    refinery = join(("$r:Coke oven and petroleum refinery"
+                     for r in ("RegionB", "RegionA", "RegionC")), ", ")
     @test notices(() -> load_data(datadir("example_small"))) == [
-        "fuel carbon exceeds measured CO2 in 5 sectors, rescaled; the worst are RegionA:g1, RegionB:g5, RegionA:g2",
+        "fuel carbon exceeds measured CO2 in 5 sectors, rescaled; the worst are RegionA:g1, \
+            RegionB:g5, RegionA:g2",
         "the consumer-tax take of RoW is scaled up from a partial base by 6.37",
-        "production income is below the consumption floor in RegionA, RoW, so it dissaves its consumption tax there",
-        "2 of 18 sectors with intermediate inputs have no essential input, 1.7 per cent of gross output"]
-    big = ["fuel carbon exceeds measured CO2 in 8 sectors, rescaled; the worst are RegionA:Coal and crude oil, RegionA:Natural gas, RegionA:g1",
+        "production income is below the consumption floor in RegionA, RoW, so it dissaves its \
+            consumption tax there",
+        "2 of 18 sectors with intermediate inputs have no essential input, 1.7 per cent of \
+            gross output"]
+    big = ["fuel carbon exceeds measured CO2 in 8 sectors, rescaled; the worst are RegionA:Coal \
+               and crude oil, RegionA:Natural gas, RegionA:g1",
            "the consumer-tax take of RoW is scaled up from a partial base by 6.65"]
-    floor = "production income is below the consumption floor in RegionA, RoW, so it dissaves its consumption tax there"
+    floor = "production income is below the consumption floor in RegionA, RoW, so it dissaves \
+        its consumption tax there"
     @test notices(() -> load_data(datadir("example_big"))) == [big;
-        "the consumption tax on household sales exceeds factor income in 3 sector(s) at the column rates, e.g. $refinery; it is re-spread within each buyer's column, and the sellers it caps keep no factor income";
-        floor; "3 of 36 sectors with intermediate inputs have no essential input, 2.1 per cent of gross output"]
+        "the consumption tax on household sales exceeds factor income in 3 sector(s) at the \
+            column rates, e.g. $refinery; it is re-spread within each buyer's column, and the \
+            sellers it caps keep no factor income";
+        floor; "3 of 36 sectors with intermediate inputs have no essential input, 2.1 per cent \
+            of gross output"]
     @test notices(() -> load_data(datadir("example_big"); consumption_prices = :basic)) == [big;
-        floor; "3 of 36 sectors with intermediate inputs have no essential input, 2.2 per cent of gross output"]
+        floor; "3 of 36 sectors with intermediate inputs have no essential input, 2.2 per cent \
+            of gross output"]
     @test notices(() -> load_data(datadir("small_one_region"))) == [
-        "consumer_tax = :auto: no per-region consumer taxes in this dataset; using the uniform world rate",
-        "consumption_prices = :auto: this dataset does not declare its household column at purchasers' prices; taking it at basic prices",
-        "production income is below the consumption floor in RegionA, so it dissaves its consumption tax there",
-        "2 of 6 sectors with intermediate inputs have no essential input, 59.7 per cent of gross output"]
+        "consumer_tax = :auto: no per-region consumer taxes in this dataset; using the uniform \
+            world rate",
+        "consumption_prices = :auto: this dataset does not declare its household column at \
+            purchasers' prices; taking it at basic prices",
+        "production income is below the consumption floor in RegionA, so it dissaves its \
+            consumption tax there",
+        "2 of 6 sectors with intermediate inputs have no essential input, 59.7 per cent of \
+            gross output"]
 end
 
 @testset "example_big satellite accounts round-trip" begin
@@ -98,7 +112,8 @@ end
 
     da = ld(profit_income = :accounts)
     a = da.accounts_r
-    pins = Dict("RegionB" => 0.4625682431443094, "RegionA" => 0.5392854573164749, "RegionC" => 0.343406619497602)
+    pins = Dict("RegionB" => 0.4625682431443094, "RegionA" => 0.5392854573164749,
+                "RegionC" => 0.343406619497602)
     ctax = findfirst(==(:corp_income_tax), ACCOUNT_ITEMS)
     for (r, p) in pins                          # the raw 2022 ratios; scale cancels
         i = findfirst(==(r), da.regions)
@@ -112,7 +127,8 @@ end
     row = findfirst(==("RoW"), da.regions)
     @test all(isnan, a[row, :]) && da.pish_r[row] == dn.pish_r[row]
     test_warns(() -> ld(profit_income = :accounts),
-               r"^profit_income = :accounts: no usable sector accounts for RoW;"; allow = LOAD_NOTES)
+               r"^profit_income = :accounts: no usable sector accounts for RoW;";
+               allow = LOAD_NOTES)
     fx = fixture_with("example_big", md -> foreach(k -> delete!(md, "$(k)_RegionA"), ACCOUNT_ITEMS))
     dd = test_warns(() -> load_data(fx; consumption_prices = :basic, profit_income = :accounts),
                     r"^profit_income = :accounts: no usable sector accounts for RegionA;";
@@ -121,48 +137,51 @@ end
     @test dd.pish_r[ide] == dn.pish_r[ide]
     big = fixture_with("example_big", md -> md["tot_gross_os_RegionB"] = repr(1.0))
     db = test_warns(() -> load_data(big; consumption_prices = :basic, profit_income = :accounts),
-                    r"^the corporate and household gross operating surplus of RegionB exceed the total$",
-                    r"^profit_income = :accounts: the accounts term of RegionB is [^,]+, truncated$";
-                    allow = ACCOUNT_NOTES)
+        r"^the corporate and household gross operating surplus of RegionB exceed the total$",
+        r"^profit_income = :accounts: the accounts term of RegionB is [^,]+, truncated$";
+        allow = ACCOUNT_NOTES)
     @test db.pish_r[fr] == 1.0
     neg = fixture_with("example_big", md -> md["hh_gross_os_RegionB"] = repr(-1e9))
     dg = test_warns(() -> load_data(neg; consumption_prices = :basic, profit_income = :accounts),
-                    r"^the household mixed income of RegionB exceeds its gross operating surplus",
-                    r"^profit_income = :accounts: the accounts term of RegionB is -[^,]+, truncated$";
-                    allow = ACCOUNT_NOTES)
+        r"^the household mixed income of RegionB exceeds its gross operating surplus",
+        r"^profit_income = :accounts: the accounts term of RegionB is -[^,]+, truncated$";
+        allow = ACCOUNT_NOTES)
     @test dg.pish_r[fr] == 0.0
     bare = fixture_with("example_big", md -> foreach(r -> foreach(k -> delete!(md, "$(k)_$r"),
-                                                                ACCOUNT_ITEMS), ("RegionB", "RegionA", "RegionC")))
+                                                                ACCOUNT_ITEMS),
+                                                     ("RegionB", "RegionA", "RegionC")))
     @test_throws "sector accounts" load_data(bare; consumption_prices = :basic,
                                              profit_income = :accounts)
     @test_throws "net operating surplus" load_data(datadir("small_one_region");
                                                    profit_income = :accounts)
     ihh, idv = (findfirst(==(k), ACCOUNT_ITEMS) for k in (:hh_gross_os, :hh_dist_received))
     dl = ld(profit_income = :accounts_level)
-    for r in ("RegionB", "RegionA", "RegionC")                 # the receipts as a level over table capital income
+    for r in ("RegionB", "RegionA", "RegionC")   # the receipts as a level over table capital income
         i = findfirst(==(r), dl.regions)
         kd = sum(dl.kd0[sectors_in(dl, i)])
         @test dl.pish_r[i] ≈ min(a[i, ihh] + a[i, idv], kd) / kd
         @test abs(dl.pish_r[i] - da.pish_r[i]) > 0.01
     end
     @test dl.pish_r[row] == dn.pish_r[row]
-    hi = fixture_with("example_big", md -> md["hh_gross_os_RegionB"] = repr(8.3e5))   # with dividends above kd, below tot
+    hi = fixture_with("example_big",
+        md -> md["hh_gross_os_RegionB"] = repr(8.3e5))   # with dividends above kd, below tot
     dh = test_warns(() -> load_data(hi; consumption_prices = :basic,
                                     profit_income = :accounts_level),
-                    r"^the corporate and household gross operating surplus of RegionB exceed the total$",
-                    r"^profit_income = :accounts_level: the accounts term of RegionB is [^,]+, truncated$";
-                    allow = ACCOUNT_NOTES)
+        r"^the corporate and household gross operating surplus of RegionB exceed the total$",
+        r"^profit_income = :accounts_level: the accounts term of RegionB is [^,]+, truncated$";
+        allow = ACCOUNT_NOTES)
     @test dh.pish_r[fr] == 1.0
     dk = test_warns(() -> load_data(hi; consumption_prices = :basic, profit_income = :accounts),
-                    r"^the corporate and household gross operating surplus of RegionB exceed the total$";
-                    allow = ACCOUNT_NOTES)
+        r"^the corporate and household gross operating surplus of RegionB exceed the total$";
+        allow = ACCOUNT_NOTES)
     @test dk.pish_r[fr] < 0.99
     dm = ld(profit_income = :accounts_level, accounts_foreign = :net)
     icr = findfirst(==(:corp_dist_received), ACCOUNT_ITEMS)
     fo = min(a[fr, idv], sum(dl.own_flows_r[fr, :]) * a[fr, idv] / (a[fr, idv] + a[fr, icr]))
     @test dm.pish_r[fr] ≈ (a[fr, ihh] + a[fr, idv] - fo) / sum(dl.kd0[sectors_in(dl, fr)])
     # (hh + dv - min(dv, row dv / (dv + cr))) / tot, row the fixture's equity inflow
-    net = Dict("RegionB" => 0.4370733889813254, "RegionA" => 0.46796886052185266, "RegionC" => 0.2872431909979069)
+    net = Dict("RegionB" => 0.4370733889813254, "RegionA" => 0.46796886052185266,
+               "RegionC" => 0.2872431909979069)
     dz = ld(profit_income = :accounts, accounts_foreign = :net)
     for (r, p) in net
         i = findfirst(==(r), dz.regions)
@@ -171,7 +190,7 @@ end
     @test all(iszero, dz.own_in_r)
     itot = findfirst(==(:tot_gross_os), ACCOUNT_ITEMS)
     @test all(iszero, da.accounts_net_r) && dz.accounts_net_r[row] == 0
-    for r in ("RegionB", "RegionA", "RegionC")                 # the netting's record is the share's loss on kd
+    for r in ("RegionB", "RegionA", "RegionC")   # the netting's record is the share's loss on kd
         i = findfirst(==(r), dz.regions)
         kd = sum(dz.kd0[sectors_in(dz, i)])
         @test dz.accounts_net_r[i] ≈ (da.pish_r[i] - dz.pish_r[i]) * kd
@@ -179,8 +198,8 @@ end
     # truncated, the loss is what survives the cap
     dhn = test_warns(() -> load_data(hi; consumption_prices = :basic,
                                      profit_income = :accounts_level, accounts_foreign = :net),
-                     r"^the corporate and household gross operating surplus of RegionB exceed the total$";
-                     allow = ACCOUNT_NOTES)
+        r"^the corporate and household gross operating surplus of RegionB exceed the total$";
+        allow = ACCOUNT_NOTES)
     kfr = sum(dh.kd0[sectors_in(dh, fr)])
     @test dhn.accounts_net_r[fr] ≈ (dh.pish_r[fr] - dhn.pish_r[fr]) * kfr
     @test retax(dz; ty_factor = 0.5).accounts_net_r == dz.accounts_net_r
@@ -219,9 +238,10 @@ end
     dc = load_data(capd; consumption_prices = :basic, profit_income = :accounts,
                    accounts_foreign = :net)
     @test dc.pish_r[fr] ≈ a[fr, ihh] / a[fr, itot]   # the cap leaves household surplus alone
-    @test ld(profit_income = :accounts, scale = 1e3).pish_r ≈ da.pish_r
-    @test ld(profit_income = :accounts_level, scale = 1e3).pish_r ≈ dl.pish_r
-    @test ld(profit_income = :accounts, accounts_foreign = :net, scale = 1e3).pish_r ≈ dz.pish_r
+    # at a scale that moves no cell of this table below factor_market_floor
+    @test ld(profit_income = :accounts, scale = 10).pish_r ≈ da.pish_r
+    @test ld(profit_income = :accounts_level, scale = 10).pish_r ≈ dl.pish_r
+    @test ld(profit_income = :accounts, accounts_foreign = :net, scale = 10).pish_r ≈ dz.pish_r
     norow = fixture_with("example_big", md -> delete!(md, "own_flows_RegionB_RegionA"))
     @test_throws "RegionB receives from every region under portfolio_income = :bilateral, absent \
         from this dataset; set accounts_foreign = :gross" load_data(norow;
@@ -232,20 +252,20 @@ end
     @test rl.wedge_r == da.wedge_r
     rx = retax(da; ty_factor = 0.5, profit = :share)
     @test rx.pish_r ≈ da.pish_r
-    for r in ("RegionB", "RegionA", "RegionC")                 # the wedge falls by the share of the added capital income
+    for r in ("RegionB", "RegionA", "RegionC")   # the wedge loses the share of added capital income
         i = findfirst(==(r), rx.regions); J = sectors_in(rx, i)
         dtax = 0.5 * sum(da.tax0[J] .- da.tax_floor0[J])
         @test rx.wedge_r[i] ≈ da.wedge_r[i] - da.pish_r[i] * dtax rtol = 1e-9
         @test rx.bhi_r[i] ≈ sum(rx.l0[J]) + rx.pish_r[i] * sum(rx.kd0[J]) + rx.wedge_r[i]
     end
     @test rx.wedge_r[fr] < 0
-    @test_throws "unknown profit" retax(da; profit = :nope)
-    @test_throws "unknown profit" run_scenarios(da, [MCScenario(name = "x",
+    @test_throws unknown_value(:profit, :nope) retax(da; profit = :nope)
+    @test_throws unknown_value(:profit, :nope) run_scenarios(da, [MCScenario(name = "x",
         spec = MCSpec(profit = :nope))])
 
     ds = ld(savings_source = :data)
     om = 1 - C_OTHER_COEF_DEFAULT
-    for r in ("RegionB", "RegionA", "RegionC")                 # the observed rate is on gross outlay
+    for r in ("RegionB", "RegionA", "RegionC")   # the observed rate is on gross outlay
         i = findfirst(==(r), ds.regions)
         @test ds.bhi_r[i] * (1 - ds.sav_rate_data_r[i]) ≈
               ds.c0_r[i] + (1 - om) / om * sum(ds.cons0[:, i])
@@ -307,7 +327,9 @@ end
     @test_throws ErrorException essential_inputs(A2, vcat(d.x0, 0.0))
     @test_throws ErrorException essential_inputs(A, -d.x0)
     @test_throws ErrorException essential_inputs(A, d.x0; coef_threshold = 1.0)   # no cell
-    @test_logs (:warn, r"^\d+ of \d+ sectors with intermediate inputs have no essential input") essential_inputs(A, d.x0)
+    @test_logs((:warn,
+                r"^\d+ of \d+ sectors with intermediate inputs have no essential input"),
+               essential_inputs(A, d.x0))
     # the drop is in fixture units; in scaled units 1e6 would lose a sector of this fixture
     ds = load_data(datadir("example_small"); scale = 1e6)
     @test ds.scale == 1e6
@@ -339,7 +361,7 @@ end
         # regional agents buy positive cells; a national activity buys one netted row instead
         pub = opts.public_agents === :regional
         nb = pub ? nothing : national_budgets(d)
-        fd(v) = att === :holder ? v : max(v, 0.0)
+        fd(v) = att === :origin ? max(v, 0.0) : v
         cats = ((d.gov_r, vec(sum(d.gov_r, dims = 2)), true),
                 (d.inv_r, vec(sum(d.inv_r, dims = 2)), true),
                 (d.invnt_r, vec(sum(d.invnt_r, dims = 2)), pub || nb.n > 0))
@@ -384,8 +406,8 @@ end
 
 @testset "the budget and destination guards no fixture reaches" begin
     # a savings scale below the destocked share of a gross base funds a negative budget
-    @test_throws ErrorException _check_ibud(-1.0, 2, "RegionA", false)
-    @test_throws ErrorException _check_ibud(0.0, 2, "RegionA", true)   # the :returns guard
+    @test_throws RunStop _check_ibud(-1.0, 2, "RegionA", false)
+    @test_throws RunStop _check_ibud(0.0, 2, "RegionA", true)   # the :returns guard
     @test _check_ibud(0.0, 2, "RegionA", false) === nothing            # the keynesian floor
     @test _check_ibud(1.0, 2, "RegionA", true) === nothing
     # a released cell with no positive destination supply cannot be priced under :cet
@@ -568,7 +590,7 @@ end
     @test any(!ismissing(MPSGE.elasticity(mc.m[:Y][s], :ot)) for s in dp.sectors)   # the cell path
     @test_throws Refusal build(d, ModelOptions(trade = :mrio, klems_nesting = :nested))
     # the LES table matches the labels too: subsistence shares differ by good
-    dl = load_data(dir; les = true)
+    dl = les_data(dir)
     sh = dl.gamma0 ./ max.(dl.cons0, eps())
     @test length(unique(round.(sh[dl.cons0 .> 0], digits = 4))) > 1
     dt = load_data(datadir("example_small"))
@@ -581,6 +603,129 @@ end
     @test klems_elasticities(dnc, dn) == ke
     @test_throws r"ces_elasticity_central" klems_bands(dnc, dn)
     @test_throws Refusal klems_bands(dt, datadir("example_small"))
+end
+
+@testset "a generation mix: small_generation's coal, gas and wind generators" begin
+    d0 = load_data(datadir("example_small"))
+    # the shipped table's notices, no other
+    d = test_warns(() -> load_data(datadir("small_generation")), LOAD_NOTES[[1, 2, 4, 5]]...)
+    sd, _ = read_fixture(datadir("small_generation"))
+    S, R = d.sectors, eachindex(d.regions)
+    Z = Matrix(sd[:, ["Z0:$s" for s in sd.sector]])
+    fd = filter(c -> any(p -> startswith(c, p), ("cons_", "gov_", "inv_", "invnt_", "exp_")),
+                names(sd))
+    rows = vec(sum(Z, dims = 2)) .+ vec(sum(Matrix(sd[:, fd]), dims = 2))
+    cols = vec(sum(Z, dims = 1)) .+ sd.imp0 .+ sd.l0 .+ sd.cap0 .+ sd.tax0
+    @test maximum(abs.(rows .- cols)) <= VA_IDENTITY_TOLERANCE   # the loader's own check
+    @test all(>=(0), Z) && all(>=(0), Matrix(sd[:, r"^(qcarb:|hhco2_|hhfuel_|l0|cap0)"]))
+    @test d.x0 ≈ vec(sum(d.Z0, dims = 2)) .+ vec(sum(d.cons0, dims = 2)) .+
+                 vec(sum(d.gov_r, dims = 2)) .+ vec(sum(d.inv_r, dims = 2)) .+
+                 vec(sum(d.invnt_r, dims = 2)) .+ d.exp0
+    @test d.x0 ≈ vec(sum(d.Z0, dims = 1)) .+ d.imp0 .+ d.l0 .+ d.kd0 .+ d.tax0
+    tot(x, f, r) = sum(f(x)[sectors_in(x, r)])
+    gdp(x, r) = tot(x, x -> x.l0 .+ x.kd0 .+ x.tax0, r) + x.ctax0[r]
+    for f in (x -> x.x0, x -> x.l0, x -> x.kd0, x -> x.co2, x -> x.ch4, x -> x.n2o,
+              x -> x.sf6, x -> x.hfc, x -> x.pfc), r in R
+        @test tot(d, f, r) ≈ tot(d0, f, r) rtol = 1e-9
+    end
+    @test all(gdp(d, r) ≈ gdp(d0, r) for r in R) && d.co2_hh == d0.co2_hh
+    G = [[findfirst(==("$r:Production of electricity by $t"), S) for t in GEN_TECHS]
+         for r in d.regions]
+    @test all(d.emask[reduce(vcat, G)]) && count(d.emask) == 9
+    fuel(j, f) = sum(d.Z0[i, j] for i in eachindex(S) if f(S[i]); init = 0.0)
+    for (r, J) in zip(d.regions, G)
+        @test d.x0[J] ./ sum(d.x0[J]) ≈ collect(GEN_SHARES[r])   # the benchmark mix
+        c, g, w = J
+        @test fuel(c, s -> endswith(s, ":g0")) > 0 && fuel(g, endswith("by gas")) > 0
+        @test fuel(w, s -> endswith(s, ":g0") || endswith(s, "by gas")) == 0
+        @test fuel(c, endswith("by gas")) == fuel(g, s -> endswith(s, ":g0")) == 0
+        @test iszero(d.co2[w]) && all(>(0), d.co2[[c, g]]) && iszero(sum(d.qcarb[:, w]))
+        @test d.kd0[w] / d.x0[w] > max(d.kd0[c] / d.x0[c], d.kd0[g] / d.x0[g])
+    end
+    gencells(mm, s) = (n = MPSGE.find_nodes(MPSGE.production(mm.m[:Y][s]));
+                       haskey(n, :gen) ? length(MPSGE.children(n[:gen][1])) : 0)
+    kg = (production = :klems, generation_nest = :technology)
+    for o in (ModelOptions(; kg...), ModelOptions(; kg..., trade = :mrio))
+        mm = build(d, o)
+        for r in R
+            J = [j for j in sectors_in(d, r) if gencells(mm, S[j]) >= 2]
+            @test !isempty(J) && all(!ismissing(MPSGE.elasticity(mm.m[:Y][S[j]], :gen))
+                                     for j in J)
+        end
+    end
+    for o in (ModelOptions(), ModelOptions(; kg...), ModelOptions(; kg..., skills = true),
+              ModelOptions(; kg..., skills = true, trade = :mrio),
+              ModelOptions(; kg..., skills = true, trade = :mrio, baseline_scale = true))
+        res = run_dynamics(build(d, o), dynoff(n_periods = 1))
+        @test maximum(abs.(res.sectoral.output .- 1)) < 1e-6
+    end
+    rg = run_dynamics(build(d, ModelOptions(; kg...)),
+                      dynoff(n_periods = 4, phil = (s, t) -> 1.02^(t - 1)))
+    @test sort(unique(rg.sectoral.period)) == 1:4 && all(isfinite, rg.sectoral.output)
+    @test all(diff(rg.agg.gdp) .> 0)
+    # a carbon levy on output moves the world's mix from coal to wind, more under a higher sigma
+    p = 0.1 / maximum(d.co2 ./ d.x0)
+    T = [[J[k] for J in G] for k in 1:3]
+    function shift(sg)
+        res = run_dynamics(build(d, ModelOptions(; kg..., carbon = :tax, sigma_gen = sg)),
+                           dynoff(n_periods = 2, carbon_price = (s, t) -> t >= 2 ? p : 0.0))
+        mix(t) = (o = res.sectoral[res.sectoral.period .== t, :output];
+                  v = [sum(o[J] .* d.x0[J]) for J in T]; v ./ sum(v))
+        return mix(2) .- mix(1)
+    end
+    lo, hi = shift(0.5), shift(4.0)
+    @test hi[3] > lo[3] > 0 && hi[1] < lo[1] < 0
+end
+
+@testset "single-origin generators: small_generation_local" begin
+    dg = load_data(datadir("small_generation"))
+    d = test_warns(() -> load_data(datadir("small_generation_local")), LOAD_NOTES[[1, 2, 4, 5]]...)
+    sd, _ = read_fixture(datadir("small_generation_local"))
+    S, R = d.sectors, eachindex(d.regions)
+    Z = Matrix(sd[:, ["Z0:$s" for s in sd.sector]])
+    fd = filter(c -> any(p -> startswith(c, p), ("cons_", "gov_", "inv_", "invnt_", "exp_")),
+                names(sd))
+    rows = vec(sum(Z, dims = 2)) .+ vec(sum(Matrix(sd[:, fd]), dims = 2))
+    cols = vec(sum(Z, dims = 1)) .+ sd.imp0 .+ sd.l0 .+ sd.cap0 .+ sd.tax0
+    @test maximum(abs.(rows .- cols)) <= VA_IDENTITY_TOLERANCE
+    @test all(>=(0), Z) && all(>=(0), Matrix(sd[:, r"^(qcarb:|hhco2_|hhfuel_|l0|cap0)"]))
+    # a generator sells in its own region only, to producers and to final demand
+    G = findall(s -> occursin("Production of electricity by", s), S)
+    away(i, r) = d.region_of[i] != r
+    @test all(d.Z0[i, j] == 0 for i in G for j in eachindex(S) if away(i, d.region_of[j]))
+    @test all(x[i, r] == 0 for x in (d.cons0, d.gov_r, d.inv_r, d.invnt_r) for i in G for r in R
+              if away(i, r))
+    # in the table: small_generation's outputs, costs and electricity bought by technology
+    sg, _ = read_fixture(datadir("small_generation"))
+    Gr = findall(s -> occursin("Production of electricity by", s), sg.sector)
+    Zg = Matrix(sg[:, ["Z0:$s" for s in sg.sector]])
+    @test rows ≈ vec(sum(Zg, dims = 2)) .+ vec(sum(Matrix(sg[:, fd]), dims = 2)) rtol = 1e-12
+    @test vec(sum(Z, dims = 1)) ≈ vec(sum(Zg, dims = 1)) rtol = 1e-12
+    @test all(sd[!, c] == sg[!, c] for c in ("l0", "cap0", "tax0", "imp0", "co2", "ch4", "n2o",
+                                              "sf6", "hfc", "pfc"))
+    for t in GEN_TECHS
+        T = filter(i -> endswith(sg.sector[i], "by $t"), Gr)
+        @test vec(sum(Z[T, :], dims = 1)) ≈ vec(sum(Zg[T, :], dims = 1)) rtol = 1e-12
+    end
+    # the household takes its generators' net sales to the other regions
+    gr, fdr = sg.region, ("cons_", "gov_", "inv_", "invnt_")
+    sales(i, q) = sum(Zg[i, gr .== q]) + sum(sg[i, p * q] for p in fdr)
+    sold(r) = sum(sales(i, q) for i in Gr for q in d.regions if gr[i] == r && q != r)
+    bought(r) = sum(sales(i, r) for i in Gr if gr[i] != r)
+    for r in d.regions
+        h = "cons_$r"
+        @test sum(sd[!, h]) - sum(sg[!, h]) ≈ sold(r) - bought(r) rtol = 1e-9
+    end
+    @test d.ctax0 ≈ dg.ctax0
+    kg = (production = :klems, generation_nest = :technology)
+    for o in (ModelOptions(), ModelOptions(; kg...), ModelOptions(; kg..., skills = true),
+              ModelOptions(; kg..., skills = true, trade = :mrio),
+              ModelOptions(; kg..., skills = true, trade = :mrio, baseline_scale = true),
+              ModelOptions(; kg..., armington = :region, share_shifters = true,
+                           baseline_scale = true))
+        res = run_dynamics(build(d, o), dynoff(n_periods = 1))
+        @test maximum(abs.(res.sectoral.output .- 1)) < 1e-6
+    end
 end
 
 @testset "MacroData positional canary" begin
@@ -598,7 +743,7 @@ end
         :benefit_rate_r, :inc_tax_take_r,
         :arm_sigma_m, :arm_sigma_m_lo, :arm_sigma_m_hi, :sigma_kle_sector,
         :sigma_klem_sector, :sigma_hm_sector, :own_flows_yield_r, :accounts_net_r,
-        :portfolio_income, :income_floor, :scale)
+        :portfolio_income, :income_floor, :scale, :loaded)
     d = load_data(datadir("example_small"))
     @test all(iszero, d.accounts_net_r) && d.portfolio_income === :bilateral
     @test size(d.hhco2) == size(d.cons0) && any(>(0), d.hhco2) &&
@@ -749,7 +894,8 @@ end
         delete!(md, "consumer_taxes_base_RoW");
         md["consumer_taxes_total"] = repr(sum(parse(Float64, md["consumer_taxes_$r"])
                                               for r in ("RegionB", "RegionA", "RegionC")))))
-    dw = test_warns(() -> load_data(fw), r"^consumer_tax = :regional: no consumer-tax base for RoW;";
+    dw = test_warns(() -> load_data(fw),
+                    r"^consumer_tax = :regional: no consumer-tax base for RoW;";
                     allow = LOAD_NOTES)
     rep = ("RegionB", "RegionA", "RegionC")
     @test isapprox(dw.tc0[ri("RoW")],
@@ -771,7 +917,7 @@ end
     dd = datadir("example_big")
     # every cell at its column's rate, the excess on the deficit; :auto is :purchasers here
     dp = test_warns(() -> load_data(dd; tax_shed = :proportional, shed_excess = :deficit),
-                    r"^the consumption tax on household sales exceeds factor income in \d+ sector\(s\), e\.g\. .*; the excess is a negative production tax$";
+                    r"^the consumption tax on household sales exceeds factor income in \d+ sector\(s\), e\.g\. .*; the excess is a negative production tax$",
                     allow = LOAD_NOTES)
     db = load_data(dd; consumption_prices = :basic)
     raw = DataFrame(Arrow.Table(dd * ".arrow"))
@@ -781,7 +927,8 @@ end
     @test dp.x0 ≈ db.x0 .- vat
     exc(d) = max.((db.x0 .- d.x0) .- (db.l0 .+ db.kd0), 0.0)   # the shed beyond factor income
     over = exc(dp) .> 0
-    @test dp.sectors[over] == ["$r:Coke oven and petroleum refinery" for r in ("RegionB", "RegionA", "RegionC")]
+    @test dp.sectors[over] == ["$r:Coke oven and petroleum refinery"
+                               for r in ("RegionB", "RegionA", "RegionC")]
     # factor income sheds it where it covers it
     @test dp.l0[.!over] .+ dp.kd0[.!over] ≈ db.l0[.!over] .+ db.kd0[.!over] .- vat[.!over]
     # an over seller keeps no factor income, and the excess is the floor's transfer into its tax
@@ -829,7 +976,7 @@ end
     @test_throws r"no seller here" load_data(datadir("example_small"); shed_excess = :deficit)
     @test_throws r"shed_excess = :deficit books the tax a purchasers'-price" load_data(dd;
         consumption_prices = :basic, shed_excess = :deficit)
-    @test_throws r"unknown shed_excess" load_data(dd; shed_excess = :nope)
+    @test_throws unknown_value(:shed_excess, :nope) load_data(dd; shed_excess = :nope)
     dt = load_data(datadir("small_one_region"))          # undeclared: the prior treatment
     dtb = load_data(datadir("small_one_region"); consumption_prices = :basic)
     @test dt.c0_r == dtb.c0_r && dt.x0 == dtb.x0 && dt.kd0 == dtb.kd0
@@ -893,7 +1040,7 @@ end
     ri(r) = findfirst(==(r), dm.regions)
     row = ri("RoW")
     @test isapprox(dn.ctax0[row], sc["consumer_taxes_RoW"]; rtol = 1e-12)
-    for r in ("RegionB", "RegionA", "RegionC")                          # reported in full, so every value agrees
+    for r in ("RegionB", "RegionA", "RegionC")   # reported in full, so every value agrees
         @test dn.ctax0[ri(r)] == dm.ctax0[ri(r)] && dn.tc0[ri(r)] == dm.tc0[ri(r)]
     end
     t = dm.tc0[row] / 2
@@ -927,11 +1074,16 @@ end
     dd = datadir("example_big")
     db = load_data(dd; consumption_prices = :basic)
     dp = load_data(dd; tax_shed = :proportional)
-    ds = Dict(m => load_data(dd; tax_shed = m) for m in (:labour, :capital, :accounts))
+    # RoW carries no accounts, so the explicit option says it sheds in proportion there
+    norow = r"^tax_shed = :accounts: no total-economy accounts for RoW, so its factors shed in "
+    ds = Dict(m => load_data(dd; tax_shed = m) for m in (:labour, :capital))
+    ds[:accounts] = test_warns(() -> load_data(dd; tax_shed = :accounts), norow;
+                               allow = LOAD_NOTES)
     @test load_data(dd).l0 == ds[:accounts].l0           # :auto is :accounts where they exist
     vat = db.x0 .- dp.x0
     scl = maximum(db.x0)
-    cp = [findfirst(==("$r:Coke oven and petroleum refinery"), dp.sectors) for r in ("RegionB", "RegionA", "RegionC")]
+    cp = [findfirst(==("$r:Coke oven and petroleum refinery"), dp.sectors)
+          for r in ("RegionB", "RegionA", "RegionC")]
     for d in values(ds)
         @test maximum(abs.((d.l0 .+ d.kd0) .- (dp.l0 .+ dp.kd0))) <= 1e-12 * scl
         @test all(iszero, d.l0[cp]) && d.kd0[cp] == dp.kd0[cp]
@@ -982,9 +1134,11 @@ end
         lg, d = Test.collect_test_logs(() -> load_data(dd;
             self_employed_labour = [r == "RegionC" ? s : 0.0 for r in d0.regions]))
         @test !any(l -> occursin("shedding proportionally", string(l.message)), lg)
-        check_logs(lg, r"^self_employed_labour: the household surplus of RegionC equals its mixed income";
+        check_logs(lg,
+                   r"^self_employed_labour: the household surplus of RegionC equals its mixed income",
                    allow = (LOAD_NOTES...,
-                            (:info, r"^tax_shed = :accounts: neither table factor exceeds the accounts in RegionC;")),
+                            (:info,
+                             r"^tax_shed = :accounts: neither table factor exceeds the accounts in RegionC;")),
                    min_level = Test.Logging.Info)
         return sum(d.l0[J]), lg
     end
@@ -1001,7 +1155,9 @@ end
     fl, fk = @test_logs (:warn, none) _shed_factors(:accounts, [0.5], [1.0], [0.0], [2.0],
                                                     [0.0], [[1]], [1.0], [1.0], ["X"])
     @test fl == fk == [0.5]
-    fl, fk = @test_logs min_level = Test.Logging.Warn _shed_factors(:accounts, [0.5], [1.0],
+    # a region without the accounts sheds proportionally, said aloud
+    noacc = r"^tax_shed = :accounts: no total-economy accounts for X, so its factors shed in "
+    fl, fk = @test_logs (:warn, noacc) _shed_factors(:accounts, [0.5], [1.0],
         [1.0], [1.0], [1.0], [[1]], [NaN], [NaN], ["X"])
     @test fl == fk == [0.5]
 end
@@ -1013,7 +1169,8 @@ end
     @test all(f -> isequal(getfield(dx, f), getfield(dt, f)), fieldnames(MacroData))
     da = test_warns(() -> load_data(dd; factor_split = :accounts),
                     r"^factor_split = :accounts: no total-economy accounts for RoW;",
-                    r"^production income is below the consumption floor in RoW, so"; allow = LOAD_NOTES)
+                    r"^production income is below the consumption floor in RoW, so";
+                    allow = LOAD_NOTES)
     scl = maximum(dt.x0)
     @test maximum(abs.((da.l0 .+ da.kd0) .- (dt.l0 .+ dt.kd0))) <= 1e-12 * scl
     @test all(>=(0), da.kd0) && all(>=(0), da.l0)
@@ -1032,9 +1189,10 @@ end
         J = sectors_in(dt, r)
         @test isapprox(sat(da, J), sat(dt, J); rtol = 1e-6)
     end
-    ds = load_data(dd; factor_split = :accounts, scale = 1000.0)
+    # scale 10 moves no cell of this table below factor_market_floor
+    ds = load_data(dd; factor_split = :accounts, scale = 10.0)
     for f in (:l0, :kd0, :cfc0)
-        @test isapprox(getfield(ds, f) .* 1000.0, getfield(da, f); rtol = 1e-11)
+        @test isapprox(getfield(ds, f) .* 10.0, getfield(da, f); rtol = 1e-11)
     end
     lsh(d, J) = sum(d.l0[J]) / (sum(d.l0[J]) + sum(d.kd0[J]))
     # the table under-records RegionA's labour and over-records RegionB's and RegionC's
@@ -1052,11 +1210,58 @@ end
           da.l0_skill[J, :] == dt.l0_skill[J, :] && da.net_os0[J] == dt.net_os0[J]
     res = run_dynamics(build(da, ModelOptions(trade = :mrio)), dynoff(n_periods = 2))
     @test maximum(abs.(res.sectoral.output .- 1)) <= 1e-9
-    @test_throws r"unknown factor_split" load_data(dd; factor_split = :nope)
+    @test_throws unknown_value(:factor_split, :nope) load_data(dd; factor_split = :nope)
     negc = fixture_with("example_big", md -> md["tot_comp_RegionB"] = repr(-1.0))
     @test_throws r"outside \(0, 1\) in RegionB" load_data(negc; factor_split = :accounts)
     @test_throws r"factor_split = :accounts needs" load_data(datadir("example_small");
                                                               factor_split = :accounts)
+end
+
+@testset "a scale that puts a cell below factor_market_floor folds it, the rest scaled" begin
+    dd = datadir("example_big")
+    d1, d10 = load_data(dd), load_data(dd; scale = 10)
+    # RegionC's coal earns 3.7e-3 of capital and labour, below the floor at scale 1000, not 10
+    coal = raw"capital of (RegionC:Coal and crude oil) \(3\.709\d+e-6\)"
+    lab = raw"labour of \1 \(3\.749\d+e-6\)"
+    fk = "a moved capital cell's capital consumption and net operating surplus are set to zero"
+    tail = raw"its 3\.744\d+e-5 heads and 7\.659\d+e-5 hours are dropped"
+    note = Regex("^factor income below the solver's resolution .+: $coal, $lab; $fk; $tail; \
+                  to keep them, load with a scale below 1000\$")
+    dk = test_warns(() -> load_data(dd; scale = 1000), note,
+        allow = LOAD_NOTES)
+    j = findfirst(==("RegionC:Coal and crude oil"), d1.sectors)
+    rc = findfirst(==("RegionC"), d1.regions)
+    @test d10.kd0[j] > 0 && d10.l0[j] > 0
+    @test all(iszero, (dk.kd0[j], dk.l0[j], dk.net_os0[j], dk.cfc0[j]))
+    @test all(iszero, dk.l0_skill[j, :])
+    @test all(iszero, dk.emp0_skill[j, :]) && all(iszero, dk.hours0_skill[j, :])
+    fold = d1.kd0[j] + d1.l0[j]
+    @test dk.tax0[j] * 1000 ≈ d1.tax0[j] + fold rtol = 1e-11
+    # RegionC's household and the budget move by no more than the folded income
+    @test abs(dk.bhi_r[rc] * 1000 - d1.bhi_r[rc]) <= fold
+    @test abs(dk.savinv0_r[rc] * 1000 - d1.savinv0_r[rc]) <= fold
+    @test abs(dk.govdef0 * 1000 - d1.govdef0) <= fold
+    @test abs(dk.sav_rate_r[rc] - d1.sav_rate_r[rc]) <= fold / d1.bhi_r[rc]
+    @test abs(dk.pish_r[rc] - d1.pish_r[rc]) <= fold / sum(d1.kd0[sectors_in(d1, rc)])
+    # every other entry is the unscaled load's, in the units scale 10 shows its field in
+    row = (:kd0, :l0, :l0_skill, :net_os0, :cfc0, :tax0, :ty0, :emp0_skill, :hours0_skill)
+    reg = (:bhi_r, :savinv0_r, :sav_rate_r, :pish_r)
+    flat(v) = v isa Real ? [Float64(v)] : Float64.(vec(collect(v)))
+    cut(v, k) = v isa Real ? v : selectdim(v, 1, k)
+    near(x, y) = (m = .!isnan.(y); isequal(isnan.(x), isnan.(y)) &&
+                  isapprox(x[m], y[m]; rtol = 1e-11, atol = 1e-14))
+    for f in fieldnames(MacroData)
+        # tax_floor0 holds the rounding's residue, whatever the scale
+        f in (:tax_floor0, :scale, :govdef0) && continue
+        a, b, c = getfield(d1, f), getfield(d10, f), getfield(dk, f)
+        if !(a isa Real || a isa AbstractArray{<:Real})
+            @test isequal(c, a)
+            continue
+        end
+        u = near(flat(b) .* 10, flat(a)) ? 1000 : 1
+        k = f in row ? setdiff(axes(a, 1), j) : f in reg ? setdiff(axes(a, 1), rc) : axes(a, 1)
+        @test near(flat(cut(c, k)) .* u, flat(cut(a, k)))
+    end
 end
 
 @testset "an outside region is a column of its own, or the take falls on own sellers" begin
@@ -1099,7 +1304,7 @@ end
             for r in eachindex(dn.regions)]
     @test isapprox(shed, dn.ctax0; rtol = 1e-9)
     @test dn.m_c0 == db.m_c0 && all(>(0), dn.m_c0)
-    @test_throws r"unknown tax_sellers" load_data(dd; tax_sellers = :nope)
+    @test_throws unknown_value(:tax_sellers, :nope) load_data(dd; tax_sellers = :nope)
     @test_throws r"tax_sellers = :own places" load_data(dd; consumption_prices = :basic,
                                                            tax_sellers = :own)
     # the floor funds the imports too, so a floored region saves their share
@@ -1149,14 +1354,16 @@ end
         @test C ≈ (1 - d.sav_rate_r[a]) * (1 - nu) * d.bhi_r[a]
         @test (d.sav_rate_r[a] < 0) == (f === :own) && rule_floor(d, a) ≈ d.bhi_r[a]
     end
-    @test_throws r"income_floor = :own leaves" load_data(datadir("example_small"); income_floor = :own)
-    @test_throws r"unknown income_floor" load_data(datadir("example_small"); income_floor = :nope)
+    @test_throws r"income_floor = :own leaves" load_data(datadir("example_small");
+                                                         income_floor = :own)
+    @test_throws(Refusal("unknown income_floor :nope; pick from :basic, :own, :system, :gross"),
+                 load_data(datadir("example_small"); income_floor = :nope))
 end
 
 @testset "the savings pool is income less gross spending" begin
     de = load_data(datadir("example_big"); savings_source = :data)
     r1 = run_dynamics(build(de, ruleopts(trade = :mrio)), dynoff(n_periods = 1)).regional
-    for r in ("RegionB", "RegionA", "RegionC")                          # the observed rate times income
+    for r in ("RegionB", "RegionA", "RegionC")   # the observed rate times income
         i = findfirst(==(r), de.regions)
         @test r1.savings[i] + de.wedge_r[i] ≈ de.sav_rate_data_r[i] * de.bhi_r[i] rtol = 1e-6
     end
@@ -1177,8 +1384,10 @@ end
     ch = findfirst(==("RegionC"), dc.regions)
     rc = retax(dc; ty_factor = 0.9, profit = :share)
     @test rc.bhi_r[ch] == dc.bhi_r[ch] && rc.wedge_r[ch] < 0
-    @test_logs (:warn, r"^no positive benchmark saving in [^;]+, left out of the keynesian pool") run_dynamics(
-        build(dt, ruleopts()), dynoff(n_periods = 1, investment_closure = :keynesian))
+    @test_logs((:warn,
+                r"^no positive benchmark saving in [^;]+, left out of the keynesian pool"),
+               run_dynamics(build(dt, ruleopts()),
+                            dynoff(n_periods = 1, investment_closure = :keynesian)))
 end
 
 @testset "a national pool sums its positive members, or every region" begin
@@ -1186,14 +1395,168 @@ end
     # the default floor floors RegionA and RoW; RegionB is the pool's one member
     @test d.regions[d.wedge_r .> 0] == ["RegionA", "RoW"]
     mm = build(d, ruleopts(trade = :mrio, public_agents = :regional))
-    go(; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 3,
-        investment_closure = :keynesian, investment_adj_speed = 0.5,
-        epsilon = (r, t) -> (r == "RegionB" && t >= 2) ? 0.05 : 0.0; kw...)))
-    @test_logs (:warn, r"^no positive benchmark saving in RegionA, RoW, left out of the keynesian pool") go()
-    ip, ifix = go().agg.investment, go(investment_closure = :fixed).agg.investment
+    dk(; kw...) = dynoff(n_periods = 3, investment_closure = :keynesian, investment_adj_speed = 0.5,
+                         epsilon = (r, t) -> (r == "RegionB" && t >= 2) ? 0.05 : 0.0; kw...)
+    go(; kw...) = (reset_model!(mm); run_dynamics(mm, dk(; kw...)))
+    # the rule's loop through this pool grows, so the run refuses it unless asked to run it
+    dead = r"^no positive benchmark saving in RegionA, RoW, left out of the keynesian pool"
+    test_warns(() -> (@test_throws POOL_ROOT_REFUSAL go()), dead)
+    ip = test_warns(() -> go(unstable_pool = :warn), dead, POOL_ROOT_WARN).agg.investment
+    ifix = go(investment_closure = :fixed).agg.investment
     @test abs(ip[3] - ifix[3]) > 1e-6                   # RegionB is a live member
-    @test go(pool_members = :all).agg.investment ≈ ifix # the summed pool is dead
+    # every region summed saves less than nothing, so the pool has no base
+    @test_throws(
+        r"^pool_members = :all sums every region's benchmark saving into the keynesian pool, and it sums to -[\d.e+]+, so the pool has no base; set pool_members = :positive or investment_pool = :regional$",
+        go(pool_members = :all))
     @test_throws Refusal go(pool_members = :nope)
+    # pooled region by region, :all and :positive held RegionA and RoW at one alike, bit for bit
+    mr = build(d, ruleopts(trade = :mrio, public_agents = :regional, investment_pool = :regional))
+    @test_throws(
+        r"^pool_members = :all keeps every region in its own keynesian pool, and RegionA, RoW do not save at the benchmark, so their pools have no base; set pool_members = :positive$",
+        run_dynamics(mr, dynoff(n_periods = 2, investment_closure = :keynesian,
+                                pool_members = :all)))
+    # a live pool of every region, RegionB's income raised, whose saving RoW outgrows by period 3
+    d2 = _with(d; bhi_r = d.bhi_r .+ [0.0, 7e6, 0.0])
+    b = _pool_saving0(d2, mm.opts)
+    @test b[1] < 0 && b[3] < 0 && sum(b) > 0
+    up(t) = DynOptions(n_periods = t, investment_closure = :keynesian, pool_members = :all,
+                       scale = (r, u) -> r == "RoW" ? 1.05^(u - 1) : 1.0)
+    @test _check_pool(mm.opts, up(2), d2) === nothing
+    @test_throws(
+        r"^period 3: the keynesian pool's benchmark saving on its members' scale indices is -[\d.e+]+, so the pool has no base; set pool_members = :positive or investment_pool = :regional$",
+        _check_pool(mm.opts, up(4), d2))
+end
+
+@testset "example_big's keynesian pool reads its member's index" begin
+    d = load_data(datadir("example_big"))
+    fr(r, t) = (r == "RegionC" ? 1.03 : 1.01)^(t - 1)
+    mm = build(d, ruleopts(baseline_scale = true))
+    go(cl; kw...) = (reset_model!(mm); run_dynamics(mm, dynoff(n_periods = 2,
+        investment_closure = cl, scale = fr, scale_pop = fr, lref = fr, kref = fr; kw...)))
+    ik = test_warns(() -> go(:keynesian),
+        r"^no positive benchmark saving in RegionB, RegionA, RoW, left out of the keynesian pool; a pool with no member keeps its investment scale at one$",
+    ).agg.investment
+    # RegionC alone saves, so its index carries the pool: 4e-16 measured, 1.4e-2 on the national
+    @test abs(ik[2] / go(:fixed).agg.investment[2] - 1) <= 1e-15
+    @test_throws(
+        r"^pool_members = :all sums every region's benchmark saving into the keynesian pool, and it sums to -[\d.e+]+, so the pool has no base; set pool_members = :positive or investment_pool = :regional$",
+        go(:keynesian; pool_members = :all))
+end
+
+"RegionC's saving over its benchmark on its index, and the pool's investment scale, per period."
+function pool_trace(mm, fr, cl)
+    reset_model!(mm)
+    b = _pool_saving0(mm.d, mm.opts)[findfirst(==("RegionC"), mm.d.regions)]
+    dc = test_warns(() -> _start_run(mm, dynoff(n_periods = 4, investment_closure = cl,
+                                                scale = fr, scale_pop = fr, lref = fr, kref = fr));
+                    allow = (r"^no positive benchmark saving in RegionB, RegionA, RoW, left out",))
+    s, isc = zeros(4), zeros(4)
+    for t in 1:4
+        _period!(dc, t)
+        s[t], isc[t] = dc.sav_r["RegionC"] / (b * fr("RegionC", t)), dc.inv_scale[1]
+    end
+    return s, isc
+end
+
+@testset "a one-member pool scales investment by its member's realised saving" begin
+    d = load_data(datadir("example_big"))
+    mm = build(d, ruleopts(baseline_scale = true))
+    fu(r, t) = (r == "RegionC" ? 1.03 : 1.01)^(t - 1)
+    # on a uniform path RegionC's saving rides its index: 5e-15 measured
+    su, iu = pool_trace(mm, (r, t) -> 1.01^(t - 1), :keynesian)
+    @test maximum(abs, su .- 1) <= 1e-14 && maximum(abs, iu .- 1) <= 1e-14
+    # unequal paths: its income falls 0.25% behind its index and its consumption runs 0.3% ahead
+    sf, _ = pool_trace(mm, fu, :fixed)
+    @test 0.92 < sf[2] < 0.93 && sf[4] < sf[3] < sf[2]
+    # the keynesian scale is last period's realised saving over its path: 2.2e-16 measured
+    sk, ik = pool_trace(mm, fu, :keynesian)
+    @test abs(sk[2] - sf[2]) <= 1e-13
+    @test maximum(abs, ik[2:4] .- sk[1:3]) <= 1e-15
+    # and lower investment lowers RegionC's income, so its saving falls faster than with it fixed
+    @test sk[3] < sf[3] && sk[4] < 0
+end
+
+@testset "a pool of every region, live with a negative member, on a constructed table" begin
+    fx = fixture_with("example_small",
+                      md -> (md["savings_rate_RegionB"] = "0.2"; md["savings_rate_RoW"] = "0.002"))
+    d = test_warns(() -> load_data(fx; savings_source = :data),
+        r"^the consumer-tax take of RoW is scaled up from a partial base by 6\.37$",
+        r"^savings_source = :data: no observed rate for RegionA; using the inferred rate$";
+        allow = LOAD_NOTES)
+    mm = build(d, ruleopts(baseline_scale = true))
+    b = _pool_saving0(d, mm.opts)
+    @test b[1] < 0 < sum(b) && b[2] > 0 && b[3] > 0
+    fr(r, t) = (r == "RegionA" ? 1.03 : 1.01)^(t - 1)
+    dc = _start_run(mm, dynoff(n_periods = 2, investment_closure = :keynesian, pool_members = :all,
+                               scale = fr, scale_pop = fr, lref = fr, kref = fr))
+    _period!(dc, 1)
+    _period!(dc, 2)
+    # the pool's saving on its members' paths: 0.981, outside its members' indices 1.01 and 1.03
+    x = first(_pool_index(dc))
+    @test x ≈ 1 + sum(b .* (fr.(d.regions, 2) .- 1)) / sum(b) rtol = 1e-14
+    @test x < 1.01
+    # so the period replicates: 7.7e-15 measured, where an index within that range is 2.9% off
+    @test abs(dc.inv_scale[1] - 1) <= 1e-14
+    # RegionA's index outgrows the pool's positive saving by period 3, and the run is refused
+    fa(r, t) = (r == "RegionA" ? 1.5 : 1.0)^(t - 1)
+    reset_model!(mm)
+    @test_throws(
+        r"^period 3: the keynesian pool's benchmark saving on its members' scale indices is -[\d.e+]+, so the pool has no base; set pool_members = :positive or investment_pool = :regional$",
+        run_dynamics(mm, dynoff(n_periods = 3, investment_closure = :keynesian,
+                                pool_members = :all, scale = fa, scale_pop = fa, lref = fa,
+                                kref = fa)))
+end
+
+@testset "the keynesian pool's loop under the household rule: its root, refused from one" begin
+    ds = load_data(datadir("example_small"))
+    # RegionB alone saves, 31,860 against national investment of 2.46e7: a root of 14.27
+    for (o, x) in (((;), 14.27), ((public_agents = :regional, investment_pool = :regional), 4.11))
+        mm = build(ds, ruleopts(; o...))
+        m = try
+            run_dynamics(mm, dynoff(n_periods = 3, investment_closure = :keynesian))
+        catch e
+            e isa Refusal || rethrow()
+            match(POOL_ROOT_REFUSAL, e.msg)
+        end
+        @test m isa RegexMatch && abs(parse(Float64, m[1]) - x) <= 0.01
+        # as fast as a saving displaced in runs of its own grows: measured 14.268 and 4.106
+        g = test_warns(() -> pool_growth(mm, dynoff(n_periods = 3, investment_closure = :keynesian),
+                                         6; δ = 1e-8); allow = (r"^no positive benchmark saving",))
+        @test abs(g - x) <= 0.01
+    end
+    # run knowingly: one warning, a 1% departure doubling in log 2 / log 14.27 periods
+    mm = build(ds, ruleopts())
+    kw(u) = dynoff(n_periods = 3, investment_closure = :keynesian, unstable_pool = u)
+    dead = r"^no positive benchmark saving in .+, left out of the keynesian pool"
+    test_warns(() -> run_dynamics(mm, kw(:warn)), POOL_ROOT_WARN; allow = (dead,))
+    @test_logs (:warn, dead) match_mode = :any (:warn, Regex(POOL_ROOT_LOOP * "a 1% departure \
+        doubles in 0\\.261 periods")) (reset_model!(mm); run_dynamics(mm, kw(:warn)))
+    reset_model!(mm)
+    @test_throws "unstable_pool" run_dynamics(mm, kw(:nope))
+    # a pool that saves more of the investment it sets: the root under one, and the run's
+    bo = test_warns(() -> load_data(datadir("big_open"); profit_income = :accounts);
+                    allow = ACCOUNT_NOTES)
+    mb = build(bo, ruleopts(baseline_scale = true))
+    for (dk, x) in (((;), 0.6446), ((closure = :frozen,), 0.6446),
+                    ((investment_adj_speed = 0.5, investment_savings_ema = 0.5), 0.8150))
+        dy = dynoff(; n_periods = 30, investment_closure = :keynesian, dk...)
+        pr = _pool_root(mb, dy)
+        @test abs(pr.root - x) <= 1e-3 && pr.err < 1e-3
+        # a productivity impulse: investment departs and dies at the measured root
+        r0 = run_dynamics(deepcopy(mb), dy)
+        r1 = run_dynamics(deepcopy(mb), _with(dy; phil = (s, t) -> t == 2 ? 1.0001 : 1.0))
+        dv = r1.agg.investment ./ r0.agg.investment .- 1
+        # measured: 1.5e-4 apart, the probe's horizon against the run's
+        @test abs(first(_pencil_roots([dv[3:30]])) - pr.root) <= 1e-3
+    end
+    # under the raw lag the stable loop holds its own cut, which the law bounds
+    c = check_growth(mb, dynoff(n_periods = 5, investment_closure = :keynesian,
+                                scale_lags = :raw))
+    @test c.ok === true && c.laws_verified === true
+    # the scarred rule's raw cut is saving the pool reinvests, so that triple is refused
+    @test_throws(r"^scale_lags = :raw has the scarred rule read last period's income unscaled",
+                 run_dynamics(mb, dynoff(n_periods = 3, investment_closure = :keynesian,
+                                         scale_lags = :raw, closure = :scarred)))
 end
 
 @testset "the ownership matrix can be read from bilateral equity income" begin
@@ -1212,8 +1575,8 @@ end
     W = ownership_matrix(d, data)
     @test all(W[r, x] ≈ (r == x ? 1 - sum(s(q, x) for q in 1:R if q != x) : s(r, x))
               for r in 1:R, x in 1:R)
-    # the ratio is scale-free, both sides being rescaled at load
-    @test ownership_matrix(load_data(fx; scale = 1e3), data) ≈ W
+    # the ratio is scale-free, both sides being rescaled at load (at a scale that folds no cell)
+    @test ownership_matrix(load_data(fx; scale = 10), data) ≈ W
     mm = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
                                capital_ownership = :data))
     res = run_dynamics(mm, dynoff(n_periods = 1, report_detail = :extended))
@@ -1222,20 +1585,25 @@ end
     flows = [r == x ? 0.0 : s(r, x) * kd[x] for r in 1:R, x in 1:R]
     @test isapprox(res.regional.gni .- res.regional.gdp,
                    vec(sum(flows, dims = 2)) .- vec(sum(flows, dims = 1)); rtol = 1e-8)
-    gone = fixture_with("example_big", md -> (inject!(md); delete!(md, "own_flows_RegionB_RegionA")))
+    gone = fixture_with("example_big",
+                        md -> (inject!(md); delete!(md, "own_flows_RegionB_RegionA")))
     @test_throws r"RegionB from RegionA carries none" ownership_matrix(load_data(gone), data)
     big = fixture_with("example_big", md -> (inject!(md);
         md["own_flows_RegionB_RegionA"] = repr(1.2 * kd[ri("RegionA")])))
     @test_throws r"paid out by RegionA" ownership_matrix(load_data(big), data)
-    neg = fixture_with("example_big", md -> (inject!(md); md["own_flows_RegionB_RegionA"] = repr(-1.0)))
+    neg = fixture_with("example_big",
+                       md -> (inject!(md); md["own_flows_RegionB_RegionA"] = repr(-1.0)))
     @test_throws r"RegionB from RegionA is negative" ownership_matrix(load_data(neg), data)
-    self = fixture_with("example_big", md -> (inject!(md); md["own_flows_RegionB_RegionB"] = repr(1.0)))
+    self = fixture_with("example_big",
+                        md -> (inject!(md); md["own_flows_RegionB_RegionB"] = repr(1.0)))
     @test_throws r"from itself" load_data(self)
     @test_throws r"has none" ownership_matrix(_with(d; kd0 = zeros(length(d.kd0))), data)
-    # the shipped fixture carries the flows; RegionC pays out over half via resident holding companies
-    Wd = @test_logs (:warn, r"^more than half the capital income of RegionC accrues abroad$") ownership_matrix(d0, data)
+    # the shipped fixture carries the flows; RegionC pays out over half via resident holding firms
+    Wd = @test_logs((:warn, r"^more than half the capital income of RegionC accrues abroad$"),
+                    ownership_matrix(d0, data))
     @test all(0 < Wd[r, r] < 1 for r in 1:R)
-    @test all(Wd[ri(r), ri(r)] > 0.5 for r in ("RegionB", "RegionA")) && Wd[ri("RoW"), ri("RoW")] > 0.9
+    @test all(Wd[ri(r), ri(r)] > 0.5 for r in ("RegionB", "RegionA")) &&
+          Wd[ri("RoW"), ri("RoW")] > 0.9
 end
 
 @testset "portfolio income reads the bilateral or the yield-imputed flows" begin
@@ -1280,12 +1648,14 @@ end
     @test ownership_matrix(dy, ModelOptions()) == Matrix{Float64}(I, R, R)
     # with every netted region carved, the corporate refusal comes first
     oyc = ModelOptions(capital_ownership = :data, corporate_account = :accounts)
-    @test_throws "every region it netted" ownership_matrix(dy, oyc)
+    @test_throws(
+        r"^accounts_foreign = :net nets the profit share that corporate_account = :accounts replaces in RegionB, RegionA, RegionC; load the data with accounts_foreign = :gross$",
+        ownership_matrix(dy, oyc))
     chz = fixture_with("example_big", md -> md["corp_gross_os_RegionC"] = repr(1e9))
     @test_throws r":yield, or load the data with portfolio_income = :bilateral$" ownership_matrix(
         test_warns(() -> load_data(chz; profit_income = :accounts, accounts_foreign = :net,
                                    portfolio_income = :yield),
-                   r"^the corporate and household gross operating surplus of RegionC exceed the total$";
+                   r"^the corporate and household gross operating surplus of RegionC exceed the total$",
                    allow = ACCOUNT_NOTES), oyc)
     nyf = fixture_with("example_big", md -> delete!(md, "own_flows_yield_RegionB_RegionA"))
     @test_throws "under portfolio_income = :yield, absent from this dataset; set \
@@ -1308,19 +1678,25 @@ end
     @test_throws "nets none" load_data(dd; portfolio_income = :yield)
     @test_throws "drop it or set accounts_foreign = :net" load_data(dd;
                                                                  portfolio_income = :bilateral)
-    @test_throws "unknown portfolio_income" ln(portfolio_income = :nope)
+    @test_throws(Refusal("unknown portfolio_income :nope; pick from :auto, :bilateral, :yield"),
+                 ln(portfolio_income = :nope))
 end
 
 @testset "the corporate account splits capital income from the accounts" begin
     d = load_data(datadir("example_big"); consumption_prices = :basic, profit_income = :accounts)
     R = length(d.regions); ri(n) = findfirst(==(n), d.regions)
     oc = ModelOptions(corporate_account = :accounts)
-    cr = @test_logs (:warn, r"^corporate_account = :accounts: no corporate surplus for RoW;") (:warn,
-        r"^corporate_account = :accounts: a corporate item is missing for RegionC;") corporate_rates(d, oc)
-    kap = Dict("RegionB" => 0.4880886194820622, "RegionA" => 0.6305911133495987, "RegionC" => 0.6806496034949427)
-    sct = Dict("RegionB" => 0.6947966265701584, "RegionA" => 0.5234810498167115, "RegionC" => 0.5231271539996373)
+    cr = @test_logs((:warn, r"^corporate_account = :accounts: no corporate surplus for RoW;"),
+                    (:warn,
+                     r"^corporate_account = :accounts: a corporate item is missing for RegionC;"),
+                    corporate_rates(d, oc))
+    kap = Dict("RegionB" => 0.4880886194820622, "RegionA" => 0.6305911133495987,
+               "RegionC" => 0.6806496034949427)
+    sct = Dict("RegionB" => 0.6947966265701584, "RegionA" => 0.5234810498167115,
+               "RegionC" => 0.5231271539996373)
     tct = Dict("RegionB" => 0.1950526337158028, "RegionA" => 0.1269586558429300, "RegionC" => 0.0)
-    psi = Dict("RegionB" => 0.44615245730365405, "RegionA" => 0.517904775609788, "RegionC" => 0.5665226269053611)
+    psi = Dict("RegionB" => 0.44615245730365405, "RegionA" => 0.517904775609788,
+               "RegionC" => 0.5665226269053611)
     for r in keys(kap)
         i = ri(r)
         @test cr.kappa[i] ≈ kap[r] rtol = 1e-12
@@ -1343,7 +1719,7 @@ end
     end
     ol = ModelOptions(corporate_account = :accounts_level)
     cl = corporate_rates(d, ol)
-    for r in ("RegionA", "RegionB")                       # the level base reproduces the published flows
+    for r in ("RegionA", "RegionB")   # the level base reproduces the published flows
         i = ri(r); kd = sum(d.kd0[sectors_in(d, i)])
         @test cl.kappa[i] * cl.tc[i] * kd ≈ g("corp_income_tax", r)
         @test cl.kappa[i] * cl.sc[i] * kd ≈ g("corp_gross_saving", r)
@@ -1351,10 +1727,37 @@ end
     conduit = fixture_with("example_big", md -> md["corp_dist_received_RegionB"] = repr(1e9))
     dcd = load_data(conduit; consumption_prices = :basic, profit_income = :accounts)
     cc = test_warns(() -> corporate_rates(dcd, on),
-                    r"^corporate_account = :accounts: the corporate margins leave the surplus for RegionB, truncated$";
+                    r"^corporate_account = :accounts: the corporate margins leave the surplus for RegionB, truncated: RegionB distributions -[\d.e]+ to 0\.0$",
                     allow = (r"^corporate_account = :accounts: no corporate surplus for RoW;",
                              r"^corporate_account = :accounts: a corporate item is missing for RegionC;"))
     @test cc.pay[ri("RegionB")] == 0 && cc.sc[ri("RegionB")] ≈ 1 - cc.tc[ri("RegionB")]
+    # every share the surplus cannot hold is named with its size: tax, saving, profit share
+    gs(r) = g("corp_gross_os", r)
+    held = fixture_with("example_big", md -> begin
+        md["corp_income_tax_RegionA"] = repr(-0.1 * gs("RegionA"))
+        md["corp_gross_saving_RegionA"] = repr(-0.2 * gs("RegionA"))
+        md["corp_income_tax_RegionB"] = repr(1.5 * gs("RegionB"))
+        md["hh_gross_os_RegionB"] = repr(3 * g("tot_gross_os", "RegionB"))
+    end)
+    dh = test_warns(() -> load_data(held; consumption_prices = :basic, profit_income = :accounts),
+                    r"^the corporate and household gross operating surplus of RegionB exceed the total$",
+                    r"^profit_income = :accounts: the accounts term of RegionB is [\d.]+, truncated$",
+                    allow = ACCOUNT_NOTES)
+    ch = test_warns(() -> corporate_rates(dh, oc),
+                    Regex("^corporate_account = :accounts: the corporate margins leave the " *
+                          "surplus for RegionB, RegionA, truncated: RegionB tax 1\\.5 to 1\\.0; " *
+                          "RegionB saving [\\d.]+ to 0\\.0; RegionB household profit share " *
+                          "[\\d.]+ to 1\\.0; RegionA tax -0\\.1 to 0\\.0; RegionA saving " *
+                          "-0\\.2 to 0\\.0\$"),
+                    allow = (r"^corporate_account = :accounts: no corporate surplus for RoW;",
+                             r"^corporate_account = :accounts: a corporate item is missing for RegionC;"))
+    @test ch.tc[ri("RegionA")] == 0 && ch.sc[ri("RegionA")] == 0 && ch.pay[ri("RegionA")] == 1
+    @test ch.tc[ri("RegionB")] == 1 && ch.sc[ri("RegionB")] == 0
+    @test corporate_share(dh, oc, ch)[ri("RegionB")] == 1
+    # a table no share of which is held logs nothing past its own gaps
+    @test_logs((:warn, r"^corporate_account = :accounts: no corporate surplus for RoW;"),
+               (:warn, r"^corporate_account = :accounts: a corporate item is missing for RegionC;"),
+               corporate_rates(d, oc))
     f = corporate_flows(d, oc)
     kd(r) = sum(d.kd0[sectors_in(d, ri(r))])
     for r in keys(kap)
@@ -1388,39 +1791,46 @@ end
     dw = _carve_corporate(_carve_ownership(d, W, :recalibrate), W, ow, cr, corporate_flows(d, ow),
                           :recalibrate)
     i = ri("RegionB")
-    @test dw.bhi_r[i] - dw.wedge_r[i] ≈ sum(d.l0[sectors_in(d, i)]) + psi["RegionB"] * kd("RegionB") + 0.2 * psi["RegionA"] * kd("RegionA")
-    @test _saving0(dw) ≈ _saving0(_carve_ownership(d, W, :recalibrate)) .- corporate_flows(d, ow).tax
-    orr = ModelOptions(corporate_account = :accounts, capital_ownership = W, corporate_tax_basis = :residence)
+    @test dw.bhi_r[i] - dw.wedge_r[i] ≈ sum(d.l0[sectors_in(d, i)]) +
+          psi["RegionB"] * kd("RegionB") + 0.2 * psi["RegionA"] * kd("RegionA")
+    @test _saving0(dw) ≈ _saving0(_carve_ownership(d, W, :recalibrate)) .-
+          corporate_flows(d, ow).tax
+    orr = ModelOptions(corporate_account = :accounts, capital_ownership = W,
+                       corporate_tax_basis = :residence)
     fr_ = corporate_flows(d, orr)
-    @test fr_.tax[i] ≈ tct["RegionB"] * (kap["RegionB"] * kd("RegionB") + 0.2 * kap["RegionA"] * kd("RegionA"))
+    @test fr_.tax[i] ≈ tct["RegionB"] * (kap["RegionB"] * kd("RegionB") +
+                                         0.2 * kap["RegionA"] * kd("RegionA"))
     dr = _carve_corporate(d, W, orr, corporate_rates(d, orr), fr_, :wedge)
-    @test dr.bhi_r[i] - dr.wedge_r[i] ≈ sum(d.l0[sectors_in(d, i)]) + (psi["RegionB"] + kap["RegionB"] * tct["RegionB"]) * kd("RegionB") +
+    @test dr.bhi_r[i] - dr.wedge_r[i] ≈ sum(d.l0[sectors_in(d, i)]) +
+          (psi["RegionB"] + kap["RegionB"] * tct["RegionB"]) * kd("RegionB") +
           0.2 * (psi["RegionA"] + kap["RegionA"] * tct["RegionA"]) * kd("RegionA") - fr_.tax[i]
     bare = fixture_with("example_big", md -> foreach(r -> foreach(k -> delete!(md, "$(k)_$r"),
-                                                                ACCOUNT_ITEMS), ("RegionB", "RegionA", "RegionC")))
+                                                                ACCOUNT_ITEMS),
+                                                     ("RegionB", "RegionA", "RegionC")))
     big = fixture_with("example_big", md -> md["corp_gross_os_RegionC"] = repr(1e9))
     dbg = test_warns(() -> load_data(big; consumption_prices = :basic, profit_income = :accounts),
-                     r"^the corporate and household gross operating surplus of RegionC exceed the total$";
+                     r"^the corporate and household gross operating surplus of RegionC exceed the total$",
                      allow = ACCOUNT_NOTES)
     co = test_warns(() -> corporate_rates(dbg, ol),
-                    r"^corporate_account = :accounts_level: the corporate surplus exceeds the base for RegionC;";
-                    allow = (r"^corporate_account = :accounts_level: no corporate surplus for RoW;",))
+                    r"^corporate_account = :accounts_level: the corporate surplus exceeds the base for RegionC;",
+                    allow = (
+                        r"^corporate_account = :accounts_level: no corporate surplus for RoW;",))
     @test co.kappa[ri("RegionC")] == 0
     dn = load_data(datadir("example_big"); consumption_prices = :basic, profit_income = :accounts,
                    accounts_foreign = :net)
     @test Set(findall(>(0), dn.accounts_net_r)) == Set(ri.(("RegionB", "RegionA", "RegionC")))
     fn = corporate_flows(dn, oc)
-    @test_throws "every region it netted" _carve_corporate(dn, Id, oc, cr, fn, :recalibrate)
-    @test_throws "every region it netted" build(dn, oc)
-    @test_throws "every region it netted" _carve_corporate(dn, W, ow, cr,
-                                                          corporate_flows(dn, ow), :wedge)
+    netted =
+        r"^accounts_foreign = :net nets the profit share that corporate_account = :accounts replaces in RegionB, RegionA, RegionC; load the data with accounts_foreign = :gross$"
+    @test_throws netted _carve_corporate(dn, Id, oc, cr, fn, :recalibrate)
+    @test_throws netted build(dn, oc)
+    @test_throws netted _carve_corporate(dn, W, ow, cr, corporate_flows(dn, ow), :wedge)
     dns = load_data(datadir("example_big"); consumption_prices = :basic, profit_income = :accounts,
                     accounts_foreign = :net, savings_source = :data)
-    @test_throws "every region it netted" _carve_corporate(dns, Id, oc, cr,
-                                                          corporate_flows(dns, oc), :wedge)
+    @test_throws netted _carve_corporate(dns, Id, oc, cr, corporate_flows(dns, oc), :wedge)
     dnw = _carve_corporate(dn, Id, oc, cr, fn, :wedge)
     dgw = _carve_corporate(d, Id, oc, cr, f, :wedge)
-    for r in ("RegionB", "RegionA", "RegionC")                 # the held incomes differ by what tops the floor
+    for r in ("RegionB", "RegionA", "RegionC")   # the held incomes differ by what tops the floor
         i = ri(r); p = dn.bhi_r[i] - dn.wedge_r[i]; fl = rule_floor(dn, i)
         @test dnw.bhi_r[i] == dn.bhi_r[i] && dnw.pish_r[i] == dgw.pish_r[i]
         @test isapprox(dgw.bhi_r[i] - dnw.bhi_r[i],
@@ -1430,13 +1840,16 @@ end
         (md[k] = repr(k == "own_flows_RegionB_RegionA" ? -1e3 : 0.0)), collect(keys(md))))
     dng = load_data(outn; consumption_prices = :basic, profit_income = :accounts,
                     accounts_foreign = :net)
-    @test findall(!iszero, dng.accounts_net_r) == [ri("RegionB")] && dng.accounts_net_r[ri("RegionB")] < 0
-    @test dng.accounts_net_r[ri("RegionB")] ≈ (d.pish_r[ri("RegionB")] - dng.pish_r[ri("RegionB")]) * kd("RegionB")
-    @test_throws "every region it netted" _carve_corporate(dng, Id, oc, cr,
-                                                          corporate_flows(dng, oc), :recalibrate)
+    @test findall(!iszero, dng.accounts_net_r) == [ri("RegionB")] &&
+          dng.accounts_net_r[ri("RegionB")] < 0
+    @test dng.accounts_net_r[ri("RegionB")] ≈
+          (d.pish_r[ri("RegionB")] - dng.pish_r[ri("RegionB")]) * kd("RegionB")
+    @test_throws(
+        r"^accounts_foreign = :net nets the profit share that corporate_account = :accounts replaces in RegionB; load the data with accounts_foreign = :gross$",
+        _carve_corporate(dng, Id, oc, cr, corporate_flows(dng, oc), :recalibrate))
     dbn = test_warns(() -> load_data(big; consumption_prices = :basic, profit_income = :accounts,
                                      accounts_foreign = :net),
-                     r"^the corporate and household gross operating surplus of RegionC exceed the total$";
+                     r"^the corporate and household gross operating surplus of RegionC exceed the total$",
                      allow = ACCOUNT_NOTES)
     cb = corporate_rates(dbn, oc)
     dbc = _carve_corporate(dbn, Id, oc, cb, corporate_flows(dbn, oc), :recalibrate)
@@ -1491,12 +1904,14 @@ end
         @test gollin[r] ≈ l atol = 1e-4
     end
     given = Dict("RegionB" => 0.2, "RegionA" => 0.4, "RegionC" => 1.0)
-    zero_gap = (:info, r"^tax_shed = :accounts: neither table factor exceeds the accounts in RegionC;")
+    zero_gap = (:info,
+                r"^tax_shed = :accounts: neither table factor exceeds the accounts in RegionC;")
     cases = ((0.5, Dict(r => 0.5 for r in acc), ()),
              ([get(given, r, 0.0) for r in d0.regions], given, (zero_gap,)),
              (:proportional, gollin, (zero_gap,)))
     rest = setdiff(eachindex(ACCOUNT_ITEMS), (ih, im, it, ic))
-    same = r"^self_employed_labour: the household surplus of RegionC equals its mixed income.*moves dwellings surplus"
+    same =
+        r"^self_employed_labour: the household surplus of RegionC equals its mixed income.*moves dwellings surplus"
     for (s, lam, zg) in cases
         a0 = d0.accounts_r
         a = test_warns(() -> load_data(dd; self_employed_labour = s), same, zg...;
@@ -1517,7 +1932,8 @@ end
     tot(r) = raw("tot_gross_os", r) - 0.5 * mi(r)
     kd(d, r) = sum(d.kd0[sectors_in(d, ri(r))])
     pa0 = test_warns(() -> ld(profit_income = :accounts),
-                     r"^profit_income = :accounts: no usable sector accounts for RoW;"; allow = LOAD_NOTES)
+                     r"^profit_income = :accounts: no usable sector accounts for RoW;";
+                     allow = LOAD_NOTES)
     pa = ld(profit_income = :accounts, self_employed_labour = 0.5)
     pl = ld(profit_income = :accounts_level, self_employed_labour = 0.5)
     for r in acc
@@ -1556,7 +1972,10 @@ end
     end
     @test fe != fe0
     dsh = load_data(dd; self_employed_labour = 0.5)
-    @test dsh.l0 == load_data(dd; self_employed_labour = 0.5, tax_shed = :accounts).l0
+    @test dsh.l0 == test_warns(() -> load_data(dd; self_employed_labour = 0.5,
+                                               tax_shed = :accounts),
+                               r"^tax_shed = :accounts: no total-economy accounts for RoW, so ";
+                               allow = (LOAD_NOTES..., same)).l0
     @test dsh.l0 .+ dsh.kd0 ≈ d0.l0 .+ d0.kd0
     lab(d, r) = sum(d.l0[sectors_in(d, ri(r))])
     @test all(r -> lab(dsh, r) >= lab(d0, r), acc) && lab(dsh, "RegionB") > lab(d0, "RegionB")
@@ -1598,12 +2017,14 @@ end
     @test dn.accounts_r[ri("RegionB"), ih] ≈
           raw("hh_gross_os", "RegionB") - gollin["RegionB"] * mi("RegionB")
     nomi = fixture_with("example_big", md -> delete!(md, "hh_mixed_income_RegionB"))
-    @test_throws "mixed income of RegionB is absent from this dataset; give NaN" load_data(nomi;
-        self_employed_labour = fill(0.5, 4))
+    @test_throws(
+        r"^self_employed_labour needs the household surplus and mixed income, absent from this dataset for RegionB; give NaN there to leave its accounts as exported$",
+        load_data(nomi; self_employed_labour = fill(0.5, 4)))
     two = fixture_with("example_big", md -> foreach(k -> k in (:tot_gross_os, :tot_comp) ||
                                              delete!(md, "$(k)_RegionA"), ACCOUNT_ITEMS))
     t0 = load_data(two)
-    skip = r"^self_employed_labour: the household surplus or mixed income of RegionA is absent.*as exported, so its compensation stays employees only"
+    skip =
+        r"^self_employed_labour: the household surplus or mixed income of RegionA is absent.*as exported, so its compensation stays employees only"
     th = test_warns(() -> load_data(two; self_employed_labour = 0.5), skip;
                     allow = (LOAD_NOTES..., same))
     tv = load_data(two; self_employed_labour = [r == "RegionA" ? NaN : 0.5 for r in t0.regions])
@@ -1637,7 +2058,8 @@ end
         self_employed_labour = [0.5, 0.5])
     @test_throws "not a flag" load_data(dd; self_employed_labour = true)
     @test_throws TypeError load_data(dd; self_employed_labour = [:proportional])
-    @test_throws "unknown self_employed_labour" load_data(dd; self_employed_labour = :nope)
+    @test_throws unknown_value(:self_employed_labour, :nope) load_data(dd;
+        self_employed_labour = :nope)
 end
 
 @testset "broken surplus accounts warn, or refuse on request" begin
@@ -1657,14 +2079,14 @@ end
     mx = fixture_with("example_big", md -> md["hh_mixed_income_RegionB"] = repr(4e5))
     @test_throws "accounts_check = :refuse: the household mixed income of RegionB" load_data(mx;
         accounts_check = :refuse)
-    @test_throws "unknown accounts_check" load_data(dd; accounts_check = :nope)
+    @test_throws unknown_value(:accounts_check, :nope) load_data(dd; accounts_check = :nope)
 end
 
 @testset "the purchasers'-price flag is read by its value" begin
     ds = datadir("example_small")
     off = fixture_with("example_small", md -> md["purchasers_prices"] = "0")
     db = test_warns(() -> load_data(off),
-                    r"^consumption_prices = :auto: this dataset does not declare its household column";
+                    r"^consumption_prices = :auto: this dataset does not declare its household column",
                     allow = LOAD_NOTES)
     dbb = load_data(ds; consumption_prices = :basic)
     @test all(f -> isequal(getfield(db, f), getfield(dbb, f)), fieldnames(MacroData))

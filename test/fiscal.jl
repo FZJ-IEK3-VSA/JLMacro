@@ -106,7 +106,8 @@
     ms0, mc0 = arm0(:sectoral), arm0(:cet)
     run_dynamics(ms0, dynoff(n_periods = 2, phik = shk3))
     for m in (mc0, mcet)
-        set_value!(m.m[:ESUB_CAP_CET]["RegionA"], 0.0); set_value!(m.m[:ESUB_CAP_CET]["RegionB"], 50.0)
+        set_value!(m.m[:ESUB_CAP_CET]["RegionA"], 0.0)
+        set_value!(m.m[:ESUB_CAP_CET]["RegionB"], 50.0)
     end
     run_dynamics(mc0, dynoff(n_periods = 2, phik = shk3))
     @test isapprox([value(mc0.m[:PKJ][d3.sectors[j]]) for j in JDE],
@@ -147,12 +148,13 @@ end
     eps5 = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0
     # RegionA's net production-tax base is negative, so a scaled :ty is refused there
     @test_throws Refusal build(d, ModelOptions(trade = :mrio,
-        public_agents = :regional, fiscal = :balanced, fiscal_instrument = :ty))
+        public_agents = :regional, fiscal = :balanced, fiscal_instrument = :ty,
+        tax_incidence = :source_region))
     for ins in (:ty, :tc, :lump_sum, :income_tax)
         # the stepped income-tax transfer is the rule's; the propensity solves its rate
         mm = build(d, (ins == :income_tax ? ruleopts : ModelOptions)(trade = :mrio,
                        public_agents = :regional, fiscal = :balanced, fiscal_instrument = ins,
-                       fiscal_tax_form = :additive))
+                       fiscal_tax_form = :additive, tax_incidence = :source_region))
         res = run_dynamics(mm, dynoff(n_periods = 3, epsilon = eps5))
         rf = res.regional
         fc = ins in (:ty, :tc) ? :fiscal_scale :
@@ -181,9 +183,10 @@ end
     @test all(f2 .≈ f2[1])
     @test sum(rn.regional[rn.regional.period .== 2, :government]) ≈
           sum(rn.regional[rn.regional.period .== 1, :government]) rtol = 1e-6
-    # :lagged passes the :require guard; the anchor scale now does what a held deficit did
+    # :lagged passes the :require guard; the anchor scale does the work of a held deficit
     mg = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                               fiscal = :balanced, fiscal_tax_form = :additive))
+                               fiscal = :balanced, fiscal_tax_form = :additive,
+                               tax_incidence = :source_region))
     rg_ = run_dynamics(mg, DynOptions(n_periods = 2, epsilon = eps5))
     @test maximum(rg_.agg.period) == 2
     # :current composes: aux instruments keep the residual claimant on the closed table
@@ -195,7 +198,8 @@ end
         @test isapprox(g[3], g[1]; rtol = 1e-6)
     end
     mtc = build(d, ruleopts(trade = :mrio, public_agents = :regional,
-                            fiscal = :balanced, fiscal_instrument = :tc))
+                            fiscal = :balanced, fiscal_instrument = :tc,
+                            tax_incidence = :source_region))
     rtc = run_dynamics(mtc, dynoff(n_periods = 3, epsilon = eps5,
                                    indexation = :current,
                                    current_residual = :consumption))
@@ -493,8 +497,12 @@ end
         sc = (gg[3] + dg) / pb.g[rg]
         @test abs(sc - 1) > 1e-3
         @test isapprox(gn[3] - gg[3], dg * (1 - sc); rtol = 0.2)
-        ia = col(f(iy()), rin, :investment)
-        @test !isapprox(ia, col(f(iy(investment_scale_base = :net)), rin, :investment);
+        # the rule's pool reinvests all of a change in its saving, a loop that grows here
+        fk(o) = hh === :propensity ? f(o) : test_warns(() -> f(_with(o; unstable_pool = :warn)),
+            POOL_ROOT_WARN; allow = (r"^no positive benchmark saving in .+, left out of the",))
+        hh === :rule && @test_throws POOL_ROOT_REFUSAL f(iy())
+        ia = col(fk(iy()), rin, :investment)
+        @test !isapprox(ia, col(fk(iy(investment_scale_base = :net)), rin, :investment);
                         rtol = 1e-6)
         # the propensity refuses a consumption residual, so investment takes it there
         cr, held = hh === :rule ? (:consumption, [1, 2, 3]) : (:investment, [1, 3])
@@ -595,7 +603,7 @@ end
     # the guard tests the funded real base under :index, the gross target under :market
     @test _ibcheckq(dy, 5.0, 2.0) == 5.0
     @test _ibcheckq(mk, 5.0, 2.0) == 7.0
-    @test_throws ErrorException _check_ibud(_ibcheckq(dy, -1.0, 2.0), 2, "RegionA")
+    @test_throws RunStop _check_ibud(_ibcheckq(dy, -1.0, 2.0), 2, "RegionA")
     @test _check_ibud(_ibcheckq(mk, -1.0, 2.0), 2, "RegionA") === nothing
     # GSC is a real activity target, so the pricing leaves it alone on either base
     @test _govtarget(mk, 10.0, 2.0, 1.5) == _govtarget(dy, 10.0, 2.0, 1.5)
@@ -646,7 +654,8 @@ end
     @test_throws Refusal build(d, ModelOptions(fiscal_tax_form = :nope))
     # the surcharge base is gross output, positive in every region
     ma = build(d, ModelOptions(trade = :mrio, public_agents = :regional,
-                               fiscal = :balanced, fiscal_tax_form = :additive))
+                               fiscal = :balanced, fiscal_tax_form = :additive,
+                               tax_incidence = :source_region))
     rb = run_dynamics(ma, dynoff(n_periods = 2))
     @test all(isapprox.(rb.sectoral.output, 1.0; atol = 1e-6))   # replicates at FSC = 1
     @test all(isapprox.(rb.regional.fiscal_scale, 1.0; atol = 1e-6))
@@ -778,7 +787,8 @@ end
     end
     # scaling the transfer with the rate builds the model that has no transfer, bit for bit
     @test isequal(go(dh, :scale, :scaled)[2].regional, runs[(true, :scale)][2].regional)
-    @test_throws r"unknown fiscal_tax_floor" build(d, ModelOptions(fiscal_tax_floor = :nope))
+    @test_throws unknown_value(:fiscal_tax_floor, :nope) build(d,
+        ModelOptions(fiscal_tax_floor = :nope))
     @test_throws r"carries none" build(d, ModelOptions(fiscal = :balanced,
                                                       fiscal_tax_floor = :scaled))
 end
@@ -850,7 +860,8 @@ end
           -fiscal_transfer0(m1.d, m1.opts)[1]
 end
 
-@testset "all three carves compose on the shipped fixture: saving, net foreign lending and replication" begin
+@testset "all three carves compose on the shipped fixture: \
+          saving, net foreign lending and replication" begin
     p = load_data(datadir("example_small"); profit_income = :auto)
     R = length(p.regions)
     W = Matrix{Float64}(I, R, R); W[1, R] = 0.2; W[R, R] = 0.8
@@ -1087,7 +1098,8 @@ end
 
 @testset "the capital-income wedge" begin
     d = load_data(datadir("example_small"))
-    R = length(d.regions); iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
+    R = length(d.regions)
+    iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
     t1(res, c) = res.regional[res.regional.period .== 1, c]
     kr = [sum(d.kd0[sectors_in(d, r)]) for r in 1:R]
     @test !_same_opts(ModelOptions(), ModelOptions(capital_tax = 0.0))
@@ -1106,7 +1118,8 @@ end
     @test t1(rk, :savings) ≈ t1(rb, :savings) .- 0.2 .* kr rtol = 1e-6   # the owner's whole take
     rrb = run_dynamics(build(d, ruleopts(; iopt...)), ext)
     rrk = run_dynamics(build(d, ruleopts(; iopt..., capital_tax = 0.2)), ext)
-    @test t1(rrk, :savings) ≈ t1(rrb, :savings) .- 0.2 .* d.pish_r .* kr rtol = 1e-6   # the rule's share
+    @test t1(rrk, :savings) ≈
+          t1(rrb, :savings) .- 0.2 .* d.pish_r .* kr rtol = 1e-6   # the rule's share
     drv = (r, t) -> t >= 2 ? 0.1 : 0.0
     rz = run_dynamics(build(d, ModelOptions(; iopt..., capital_tax = 0.0)),
                       dynoff(n_periods = 2, report_detail = :extended, capital_tax = drv))
@@ -1126,7 +1139,8 @@ end
     @test_throws Refusal run_dynamics(build(d, ModelOptions(; iopt...)),
                                              dynoff(n_periods = 2, capital_tax = drv))
     @test_throws Refusal run_dynamics(build(d, ModelOptions(; iopt..., capital_tax = 0.0)),
-                                             dynoff(n_periods = 2, capital_tax = (r, t) -> t >= 2 ? 1.0 : 0.0))
+                                             dynoff(n_periods = 2,
+                                                    capital_tax = (r, t) -> t >= 2 ? 1.0 : 0.0))
 end
 
 @testset "the capital wedge from the sector accounts" begin
@@ -1135,7 +1149,9 @@ end
     iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
     t1(res, c) = res.regional[res.regional.period .== 1, c]
     kd = [sum(de.kd0[sectors_in(de, r)]) for r in 1:R]
-    tk = @test_logs (:warn, r"^capital_tax = :accounts: no corporate income tax for RegionC, RoW,") capital_tax_rates(de, ModelOptions(capital_tax = :accounts))
+    tk = @test_logs((:warn,
+                     r"^capital_tax = :accounts: no corporate income tax for RegionC, RoW,"),
+                    capital_tax_rates(de, ModelOptions(capital_tax = :accounts)))
     @test tk[ri("RegionA")] ≈ 0.08005900013736174 rtol = 1e-12
     @test tk[ri("RegionB")] ≈ 0.0952029707166865 rtol = 1e-12
     @test tk[ri("RegionC")] == 0 && tk[ri("RoW")] == 0
@@ -1150,7 +1166,8 @@ end
     ra = run_dynamics(ma, ext)
     @test maximum(abs.(ra.sectoral.output .- 1)) < 1e-6
     @test t1(ra, :deficit) .- t1(rb, :deficit) ≈ -tk .* kd rtol = 1e-6
-    W = Matrix{Float64}(I, R, R); W[ri("RegionB"), ri("RegionA")] = 0.2; W[ri("RegionA"), ri("RegionA")] = 0.8
+    W = Matrix{Float64}(I, R, R); W[ri("RegionB"), ri("RegionA")] = 0.2
+    W[ri("RegionA"), ri("RegionA")] = 0.8
     ow = ModelOptions(; iopt..., capital_ownership = W)
     ok = ModelOptions(; iopt..., capital_ownership = W, capital_tax = :accounts)
     mo, mw = build(de, ok), build(de, ow)
@@ -1159,34 +1176,43 @@ end
     dgdef = value(mw.m[:GDEF]["RegionA"]) - value(mo.m[:GDEF]["RegionA"])
     @test dgdef ≈ tk[ri("RegionA")] * kd[ri("RegionA")] rtol = 1e-8
     take = tk .* kd
-    @test _saving0(mo.d)[ri("RegionB")] ≈ _saving0(mw.d)[ri("RegionB")] - (W * take)[ri("RegionB")] rtol = 1e-9
+    @test _saving0(mo.d)[ri("RegionB")] ≈
+          _saving0(mw.d)[ri("RegionB")] - (W * take)[ri("RegionB")] rtol = 1e-9
     oc = ModelOptions(; iopt..., capital_tax = :accounts, corporate_account = :accounts)
     cr = corporate_rates(de, oc)
     c0 = corporate_rates(de, ModelOptions(corporate_account = :accounts))
     acc = [ri("RegionB"), ri("RegionA"), ri("RegionC")]
-    @test cr.tc ≈ max.(c0.tc .- tk, 0) ./ (1 .- tk)          # the wedge takes its rate off the corporate one
+    @test cr.tc ≈
+          max.(c0.tc .- tk, 0) ./ (1 .- tk)   # the wedge takes its rate off the corporate one
     @test cr.sc ≈ c0.sc && cr.pay[acc] ≈ (1 .- cr.tc .- c0.sc ./ (1 .- tk))[acc]
-    @test (cr.pay .* (1 .- tk))[acc] ≈ (1 .- c0.tc .- c0.sc)[acc]   # the corporate payout is unchanged
-    cn = corporate_rates(de, ModelOptions(; iopt..., capital_tax = :accounts, corporate_account = :accounts,
+    @test (cr.pay .* (1 .- tk))[acc] ≈
+          (1 .- c0.tc .- c0.sc)[acc]   # the corporate payout is unchanged
+    cn = corporate_rates(de, ModelOptions(; iopt..., capital_tax = :accounts,
+                                          corporate_account = :accounts,
                                           corporate_distribution = :net))
-    n0 = corporate_rates(de, ModelOptions(corporate_account = :accounts, corporate_distribution = :net))
+    n0 = corporate_rates(de, ModelOptions(corporate_account = :accounts,
+                                          corporate_distribution = :net))
     @test cn.pay ≈ n0.pay ./ (1 .- tk) && cn.sc[acc] ≈ ((1 .- cn.tc .- cn.pay) .* (1 .- tk))[acc]
     mc = build(de, oc)
     rc = run_dynamics(mc, ext)
     @test maximum(abs.(rc.sectoral.output .- 1)) < 1e-6
     @test corporate_flows(de, oc).tax_src ≈ c0.kappa .* max.(c0.tc .- tk, 0) .* kd
-    @test t1(rc, :tax_revenue) .- t1(rb, :tax_revenue) ≈ take .+ corporate_flows(de, oc).tax_src rtol = 1e-6
+    @test t1(rc, :tax_revenue) .- t1(rb, :tax_revenue) ≈
+          take .+ corporate_flows(de, oc).tax_src rtol = 1e-6
     d2 = retax(de; tk_factor = 2.0)
     @test capital_tax_rates(d2, ModelOptions(capital_tax = :accounts)) ≈ 2 .* tk
     @test d2.pish_r ≈ de.pish_r
-    @test_throws Refusal capital_tax_rates(retax(de; tk_factor = 20.0), ModelOptions(capital_tax = :accounts))
+    @test_throws Refusal capital_tax_rates(retax(de; tk_factor = 20.0),
+                                           ModelOptions(capital_tax = :accounts))
     @test capital_tax_rates(d2, ModelOptions(capital_tax = 0.1)) == fill(0.1, R)
 end
 
 @testset "the capital fiscal instrument" begin
     d = load_data(datadir("example_small"))
-    R = length(d.regions); iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
-    mi = build(d, ModelOptions(; iopt..., fiscal = :balanced, capital_tax = 0.0, fiscal_instrument = :capital))
+    R = length(d.regions)
+    iopt = (trade = :mrio, public_agents = :regional, tax_incidence = :source_region)
+    mi = build(d, ModelOptions(; iopt..., fiscal = :balanced, capital_tax = 0.0,
+                               fiscal_instrument = :capital))
     r3 = run_dynamics(mi, dynoff(n_periods = 3, report_detail = :extended,
                                  epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0))
     @test all(abs.(r3.regional.fiscal_rate[1:R]) .< 1e-8)
@@ -1194,15 +1220,20 @@ end
     @test r3.regional.government[2R+1:3R] ≈ r3.regional.government[1:R] rtol = 1e-9
     de = findfirst(==("RegionA"), d.regions)
     @test abs(r3.regional.fiscal_rate[2R+de] - r3.regional.fiscal_rate[de]) > 1e-4
-    m1 = build(d, ModelOptions(; iopt..., fiscal = :balanced, capital_tax = 0.0, fiscal_instrument = :capital))
-    run_dynamics(m1, dynoff(n_periods = 1, warmstart = true))   # stamps the solved zero, then lifts it
+    m1 = build(d, ModelOptions(; iopt..., fiscal = :balanced, capital_tax = 0.0,
+                               fiscal_instrument = :capital))
+    run_dynamics(m1, dynoff(n_periods = 1,
+                            warmstart = true))   # stamps the solved zero, then lifts it
     @test all(start_value(MPSGE.get_variable(m1.m[:TKX][r])) >= KTAX_START for r in d.regions)
-    mn = build(d, ModelOptions(trade = :mrio, fiscal = :balanced, capital_tax = 0.0, fiscal_instrument = :capital))
+    mn = build(d, ModelOptions(trade = :mrio, fiscal = :balanced, capital_tax = 0.0,
+                               fiscal_instrument = :capital))
     rn = run_dynamics(mn, dynoff(n_periods = 2, report_detail = :extended,
                                  epsilon = (r, t) -> (r == "RegionA" && t >= 2) ? 0.05 : 0.0))
     @test maximum(abs.(rn.sectoral.output[1:length(d.sectors)] .- 1)) < 1e-6
-    @test abs(rn.regional.fiscal_rate[R+1]) > 1e-6 && rn.regional.fiscal_rate[R+1] ≈ rn.regional.fiscal_rate[2R] # one common wedge
-    @test_throws Refusal build(d, ModelOptions(; iopt..., fiscal = :balanced, fiscal_instrument = :capital))
+    @test abs(rn.regional.fiscal_rate[R+1]) > 1e-6 &&
+          rn.regional.fiscal_rate[R+1] ≈ rn.regional.fiscal_rate[2R] # one common wedge
+    @test_throws Refusal build(d, ModelOptions(; iopt..., fiscal = :balanced,
+                                               fiscal_instrument = :capital))
     @test_throws Refusal build(d, ModelOptions(trade = :mrio, public_agents = :regional,
         tax_incidence = :national_pool, fiscal = :balanced, fiscal_scope = :regional,
         capital_tax = 0.0, fiscal_instrument = :capital))
@@ -1244,8 +1275,9 @@ end
     fx = fixture_with("example_big", md -> delete!(md, "income_tax_take_rate_RegionB"))
     dn = load_data(fx)
     fr = findfirst(==("RegionB"), dn.regions)
-    tw = @test_logs (:warn, r"^income_tax_scaling = :wage_bill: no income-tax take for RegionB;") observed_income_tax(dn,
-        ModelOptions(income_tax_scaling = :wage_bill))
+    tw = @test_logs((:warn,
+                     r"^income_tax_scaling = :wage_bill: no income-tax take for RegionB;"),
+                    observed_income_tax(dn, ModelOptions(income_tax_scaling = :wage_bill)))
     @test tw[fr] == dn.inc_tax_rate_r[fr]
     @test_throws r"set a share" build(de, ModelOptions(; carve..., benefit_share = :data,
                                                       benefit_rule = :replacement))
@@ -1267,7 +1299,8 @@ end
     flat(o; kw...) = run_cached(build(d, o), DynOptions(; n_periods = 40,
         capital_accum = false, phil = pulse, report_detail = :extended, kw...))
     # under :current a steered period's gap may end past its tolerance and noise
-    gapnote = r"^period \d+: the debt steer's gap is \S+ of its tolerance after \d+ steps, its noise \S+$"
+    gapnote =
+        r"^period \d+: the debt steer's gap is \S+ of its tolerance after \d+ steps, its noise \S+$"
     held(o; kw...) = test_warns(() -> flat(o; debt_feedback = :path, kw...);
         allow = get(kw, :indexation, :lagged) === :current ? (gapnote, AUTO_EMISSIONS...) :
                 AUTO_EMISSIONS)
@@ -1323,6 +1356,18 @@ end
                     flip(:ty), stopped)
     @test maximum(re.agg.period) == 5
     @test re.status.status[end] == REFUSED_STATUS
+    # a deficit path past the cap fails the solve short of the step, and the stop still says why
+    mi = build(d, ModelOptions(trade = :mrio, depreciation_fund = :none, armington = :cell,
+                               investment = :saving, fiscal = :balanced))
+    gi = 2 * national_budgets(d).i
+    rs = test_warns(() -> run_dynamics(mi, dynoff(n_periods = 2,
+                                                  gdef_path = (r, t) -> t >= 2 ? gi : 0.0)),
+                    r"^period 2: the parameter continuation reached 0\.75 of the step from",
+                    Regex("^period 2: along the parameter continuation from period 1, at 0\\.75 " *
+                          "of the step, the fiscal scale drives the effective output-tax rate " *
+                          "of RegionB:g0 to $num, so its producer keeps nothing of the sale; .+; " *
+                          "trajectory truncated at period 1\$"))
+    @test rs.status.status[end] == REFUSED_STATUS
     # a surcharge recycles the same receipts without inverting a rate
     ma, mc = build(d, o(fiscal_tax_form = :additive)), build(d, o(fiscal_instrument = :tc))
     ra = test_warns(() -> run_dynamics(ma, DynOptions(n_periods = 8, carbon_price = path(0.7))))
@@ -1330,4 +1375,27 @@ end
     rc = test_warns(() -> run_dynamics(mc, DynOptions(n_periods = 4, carbon_price = path(0.57))),
                     flip(:tc))
     @test maximum(rc.agg.period) == 4
+end
+
+@testset "the fixed points' current_rtol: slopes a fit can differentiate" begin
+    d = load_data(datadir("example_small"))
+    j, ne, T, h = argmax(d.x0), length(d.sectors), 4, 1e-4
+    function outs(m0, y, x)
+        r = run_dynamics(deepcopy(m0),
+            _with(y; phil = (s, t) -> t >= 2 ? (t >= 3 ? 1.02 : 1.0) * (1 + x) : 1.0))
+        return [r.agg.gdp[2:T]; r.sectoral.output[ne .* (1:(T - 1)) .+ j];
+                r.agg.co2[2:T] ./ sum(d.co2)]
+    end
+    slope(m0, y) = (outs(m0, y, h) .- outs(m0, y, -h)) ./ (2h)
+    # the stepped payroll instrument, and the current-price budgets; 1e-13 the tightest reached
+    for (o, y, dflt) in ((ModelOptions(fiscal = :balanced, fiscal_instrument = :payroll,
+                                       payroll_tax = 0.2), dynoff(n_periods = T), 1e-6),
+                         (ModelOptions(), dynoff(n_periods = T, indexation = :current,
+                                                 budget_accel = :vector), 1e-7))
+        m0 = build(d, o)
+        ref = slope(m0, _with(y; current_rtol = 1e-13))
+        # measured 5.7e-10 and 5.9e-10 at the fit value; 1.1e-5 and 5.3e-7 at the default
+        @test maximum(abs.(slope(m0, _with(y; current_rtol = CURRENT_RTOL_FIT)) .- ref)) < 1e-8
+        @test maximum(abs.(slope(m0, y) .- ref)) > dflt
+    end
 end
