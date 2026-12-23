@@ -1,14 +1,3 @@
-<!-- logo:header:start -->
-<p align="center">
-  <a href="https://www.fz-juelich.de/en/ice/ice-2">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FZJ-IEK3-VSA/README_assets/v.1.0.0/ICE2_Logos/JSA-Header-dark.svg">
-      <img src="https://raw.githubusercontent.com/FZJ-IEK3-VSA/README_assets/v.1.0.0/ICE2_Logos/JSA-Header.svg" alt="Jülich Systems Analysis" height="80">
-    </picture>
-  </a>
-</p>
-<!-- logo:header:end -->
-
 # JLMacro
 
 **Multi-Region Dynamic General-Equilibrium Macroeconomics in Julia**
@@ -17,11 +6,11 @@ A multi-region, dynamic macroeconomic CGE model built on [MPSGE.jl](https://gith
 
 ## Dependencies
 
-Julia (developed and tested against 1.12), and the registered packages pinned in `Project.toml`: [MPSGE.jl](https://github.com/anthofflab/MPSGE.jl) (pinned to 0.7.1), [PATHSolver.jl](https://github.com/chkwon/PATHSolver.jl), [JuMP.jl](https://github.com/jump-dev/JuMP.jl), [DataFrames.jl](https://github.com/JuliaData/DataFrames.jl), [Arrow.jl](https://github.com/apache/arrow-julia), [CSV.jl](https://github.com/JuliaData/CSV.jl), JSON, and the standard-library `Test`. PATHSolver also needs a PATH licence (see below).
+Julia (developed and tested against 1.12), and the registered packages pinned in `Project.toml`: [MPSGE.jl](https://github.com/anthofflab/MPSGE.jl) (pinned to 0.7.2), [PATHSolver.jl](https://github.com/chkwon/PATHSolver.jl), [JuMP.jl](https://github.com/jump-dev/JuMP.jl), [DataFrames.jl](https://github.com/JuliaData/DataFrames.jl), [Arrow.jl](https://github.com/apache/arrow-julia), [CSV.jl](https://github.com/JuliaData/CSV.jl), JSON, and the standard libraries `Distributed`, `LinearAlgebra`, `Random`, `Statistics` and `Test`. PATHSolver also needs a PATH licence (see below).
 
 ## Install
 
-```julia
+```bash
 julia --project=JLMacro -e 'using Pkg; Pkg.instantiate()'
 ```
 
@@ -41,7 +30,9 @@ mm = build_model(d, ModelOptions())            # build the model
 run_dynamics(mm, DynOptions())                 # solve the dynamic path
 ```
 
-Key entry points: `load_data` (`src/data.jl`), `build_model` (`src/model.jl`), `run_dynamics` (`src/dynamics.jl`), `run_montecarlo` (`src/montecarlo.jl`).
+`bootstrap.jl` loads the package module `JLMacro` (`src/JLMacro.jl`) and brings its names into the session. The first load after installing, or after an edit under `src/` or to `data/parameters.json` or `data/options.json`, compiles the package once; later loads use the compiled cache. `calibration/bootstrap.jl` loads the optional calibration the same way, as the module `JLMacroCalibration` (`calibration/src/JLMacroCalibration.jl`), compiled once after an edit under `calibration/src/` or `src/`.
+
+Key entry points: `load_data` (`src/data.jl`), `build_model` (`src/model.jl`), `run_dynamics` (`src/dynamics.jl`), `run_montecarlo` (`src/montecarlo.jl`), `fit_baseline` (`calibration/src/baseline_fit.jl`, loaded by `calibration/bootstrap.jl`).
 
 ## Data
 
@@ -123,14 +114,6 @@ The licence for this software is described in the LICENSE file. The example data
 
 31. Acemoglu, D., & Restrepo, P. (2019). Automation and new tasks: How technology displaces and reinstates labor. *Journal of Economic Perspectives*, 33(2), 3–30. <https://doi.org/10.1257/jep.33.2.3>
 
+32. Pothen, F., & Hübler, M. (2021). A forward calibration method for analyzing energy policy in new quantitative trade models. *Energy Economics*, 100, 105352. <https://doi.org/10.1016/j.eneco.2021.105352>
 
-<p align="left">
-  <!-- logo:helmholtz:start -->
-  <a href="https://www.helmholtz.de/en/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FZJ-IEK3-VSA/README_assets/v.1.0.0/Helmholtz_Logos/Helmholtz-Logo-White-RGB.svg">
-      <img src="https://raw.githubusercontent.com/FZJ-IEK3-VSA/README_assets/v.1.0.0/Helmholtz_Logos/Helmholtz-Logo-Dark-Blue-RGB.svg" alt="Helmholtz Association" width="200">
-    </picture>
-  </a>
-  <!-- logo:helmholtz:end -->
-</p>
+
