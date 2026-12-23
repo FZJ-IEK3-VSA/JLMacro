@@ -4,7 +4,7 @@
 cap_sector_set(d::MacroData, opts::ModelOptions) =
     opts.cap_sectors === :all ? d.sectors :
     opts.cap_sectors isa Vector{String} ? opts.cap_sectors :
-    refuse("unknown cap_sectors $(opts.cap_sectors)")
+    check_option(opts.cap_sectors, :cap_sectors)
 
 "Base-good labels, in `base_of` index order."
 function base_goods(d::MacroData)
@@ -85,12 +85,90 @@ regional_fsav(opts::ModelOptions) = opts.investment === :budget &&
     (opts.external.scope == :regional ||
      (opts.external.balance == :fixed_rer && opts.trade == :mrio && !has_external(opts)))
 
+"Share of each region's foreign-savings lever its investor spends; its household spends the rest."
+function lever_shares(d::MacroData, opts::ModelOptions)
+    v = opts.external.incidence
+    v isa Symbol && check_option(v, :external_incidence)
+    v isa Symbol || 0 <= v <= 1 || refuse("external incidence = $v is the share of each \
+        region's foreign-savings lever its investor spends; give a number in [0, 1]")
+    R = length(d.regions)
+    v === :absorption || return fill(v === :household ? 0.0 : v === :investment ? 1.0 : v, R)
+    # the benchmark investment budget over it and the household's spending
+    pb = public_budgets(d, opts)
+    ib = max.(pb.i .- pb.di, 0.0)
+    return ib ./ max.(d.c0_r .+ ib, eps())
+end
+
 "Per-sector emissions base of the pricing instruments, kg CO2-eq."
 carbon_base(d::MacroData, opts::ModelOptions) = opts.carbon_basket == :co2 ? d.co2 :
     d.co2 .+ opts.gwp.ch4 .* d.ch4 .+ opts.gwp.n2o .* d.n2o .+ opts.gwp.sf6 .* d.sf6 .+
     opts.gwp.hfc .* d.hfc .+ opts.gwp.pfc .* d.pfc
 
 fuel_content(d::MacroData) = d.qcarb ./ ifelse.(d.Z0 .> 0, d.Z0, Inf)
+fuel_content(d::MacroData, o::ModelOptions) = fuel_account(d, o) ./ ifelse.(d.Z0 .> 0, d.Z0, Inf)
+
+const FUEL_ACCOUNT_TOL = 1e-9   # share of a sector's CO2 under which its account counts as full
+
+"Weight per base good under fuel_account = :apportioned, NaN off the fuel goods; refused if unfit."
+function fuel_weights(d::MacroData, o::ModelOptions)
+    G, n = base_goods(d), length(d.sectors)
+    num, den = zeros(length(G)), zeros(length(G))
+    for j in 1:n, i in 1:n
+        d.qcarb[i, j] > 0 || continue
+        num[d.base_of[i]] += d.qcarb[i, j]
+        den[d.base_of[i]] += d.Z0[i, j]
+    end
+    acct = num .> 0
+    # the table's own content: kg over the benchmark purchases of the cells the account has
+    isempty(o.fuel_carbon) && return ifelse.(acct, num ./ max.(den, eps()), NaN)
+    w = fill(NaN, length(G))
+    for g in sort!(collect(keys(o.fuel_carbon)))
+        v = o.fuel_carbon[g]
+        k = findfirst(==(g), G)
+        k === nothing && refuse("fuel_carbon: $g is not a good of the data; name base goods, \
+            as $(first(G))")
+        isfinite(v) && v >= 0 || refuse("fuel_carbon gives $g the weight $v; give a finite \
+            weight at or above zero")
+        w[k] = v
+    end
+    miss = G[acct .& isnan.(w)]
+    isempty(miss) || refuse("fuel_carbon weighs the fuel goods, and the table's account also \
+        has cells in $(join(miss, ", ")); give each a weight, or leave fuel_carbon empty for \
+        the account's own contents")
+    return w
+end
+
+"The fuel account in force, kg by leg: the table's, or with each sector's missing CO2 apportioned."
+function fuel_account(d::MacroData, o::ModelOptions)
+    o.fuel_account === :table && return d.qcarb
+    wi = fuel_weights(d, o)[d.base_of]
+    q, impc = copy(d.qcarb), import_carbon(d, o)
+    for j in axes(q, 2)
+        e = d.co2[j] - sum(@view q[:, j]) - impc[j]
+        e > FUEL_ACCOUNT_TOL * d.co2[j] || continue
+        v = [isnan(wi[i]) ? 0.0 : wi[i] * max(d.Z0[i, j], 0.0) for i in axes(q, 1)]
+        s = sum(v)
+        s > 0 && (q[:, j] .+= e .* v ./ s)
+    end
+    return q
+end
+
+"Per sector, whether it buys a fuel good of positive weight, a leg apportioning can load."
+function fuel_buyers(d::MacroData, o::ModelOptions)
+    wi = fuel_weights(d, o)[d.base_of]
+    return [any(i -> wi[i] > 0 && d.Z0[i, j] > 0, axes(d.Z0, 1)) for j in axes(d.Z0, 2)]
+end
+
+"Shares of the priced basket: on the table's legs, apportioned, and left on output by cause."
+function fuel_shares(d::MacroData, o::ModelOptions)
+    tot, impc = max(sum(carbon_base(d, o)), eps()), import_carbon(d, o)
+    acc, buy = fuel_account(d, o), fuel_buyers(d, o)
+    left = max.(d.co2 .- vec(sum(acc; dims = 1)) .- impc, 0.0)
+    left[left .<= FUEL_ACCOUNT_TOL .* d.co2] .= 0.0
+    return (table = (sum(d.qcarb) + sum(impc)) / tot, moved = (sum(acc) - sum(d.qcarb)) / tot,
+            buyers = sum(left[buy]) / tot, nofuel = sum(left[.!buy]) / tot,
+            gases = sum(carbon_base(d, o) .- d.co2) / tot)
+end
 
 "Household CO2 per unit of each benchmark purchase, kg, one rate over a base good's origins."
 function hh_content(d::MacroData)
@@ -102,6 +180,10 @@ end
 
 "Government direct CO2 per region, the part of co2_hh no household row carries."
 gov_direct(d::MacroData) = d.co2_hh .- vec(sum(d.hhco2, dims = 1))
+
+"Benchmark household CO2 per region under the carbon price: co2_hh, the government's out if so."
+hh_covered(d::MacroData, o::ModelOptions) =
+    o.government_carbon === :outside ? d.co2_hh .- gov_direct(d) : d.co2_hh
 
 const HH_FUEL_MAJORITY = 0.5   # the majority cut of fuel in the CO2 goods' purchases
 
@@ -119,14 +201,15 @@ import_carbon(d::MacroData, opts::ModelOptions) =
 "Emissions still levied on output; the fuel side is netted out under carbon_levy = :fuel."
 carbon_out(d::MacroData, opts::ModelOptions) = opts.carbon_levy == :output ?
     carbon_base(d, opts) :
-    max.(carbon_base(d, opts) .- vec(sum(d.qcarb, dims = 1)) .- import_carbon(d, opts), 0.0)
+    max.(carbon_base(d, opts) .- vec(sum(fuel_account(d, opts), dims = 1)) .-
+         import_carbon(d, opts), 0.0)
 
 "Largest per-unit rate one price unit implies; the permit auxiliary's unit, so it is O(1)."
 # every term is per unit of the buyer's own output, so the maximum compares like with like
 ets_norm(d::MacroData, opts::ModelOptions) = (xj = max.(d.x0, 1e-9); max(
     maximum(carbon_out(d, opts) ./ xj; init = 0.0),
     opts.carbon_levy == :output ? 0.0 :
-        max(maximum(d.qcarb ./ reshape(xj, 1, :); init = 0.0),
+        max(maximum(fuel_account(d, opts) ./ reshape(xj, 1, :); init = 0.0),
             maximum(import_carbon(d, opts) ./ xj; init = 0.0))))
 
 "Border-adjustment cells: outside-coalition origins with positive flow through scoped nests."
@@ -170,8 +253,8 @@ function ownership_matrix(d::MacroData, opts::ModelOptions)
             set capital_ownership = :data")
     if opts.capital_ownership === :data && opts.portfolio_income !== d.portfolio_income &&
        any(!iszero, d.accounts_net_r)
-        od = ModelOptions(; (f => f === :portfolio_income ? d.portfolio_income : getfield(opts, f)
-                             for f in fieldnames(ModelOptions))...)
+        od = _from_fields(ModelOptions, Any[f === :portfolio_income ? d.portfolio_income :
+                                            getfield(opts, f) for f in fieldnames(ModelOptions)])
         _check_net_carve(d, opts, corporate_rates(d, opts).kappa, opts.ownership_anchor,
                          ownership_matrix(d, od))
         refuse("the profit share was netted of the equity income from abroad under \
@@ -207,7 +290,7 @@ function ownership_matrix(d::MacroData, opts::ModelOptions)
             $(join(abroad, ", ")) accrues abroad" maxlog = 1
     else
         opts.capital_ownership isa Symbol &&
-            refuse("unknown capital_ownership $(opts.capital_ownership)")
+            check_option(opts.capital_ownership, :capital_ownership)
         W = collect(Float64, opts.capital_ownership)
     end
     size(W) == (R, R) ||
@@ -235,7 +318,11 @@ function corporate_rates(d::MacroData, opts::ModelOptions)
     kappa, pay, tc, sc = zeros(R), zeros(R), zeros(R), zeros(R)
     base = [acct === :accounts ? at(r, :tot_gross_os) : sum(d.kd0[sectors_in(d, r)]; init = 0.0)
             for r in 1:R]
-    miss, over, part, bind = String[], String[], String[], String[]
+    miss, over, part, bind, cuts = String[], String[], String[], String[], String[]
+    # a margin held inside the surplus: its region and its share before and after
+    sig(x) = round(x; sigdigits = 3)
+    held(r, what, x, y) = x == y ||
+        (push!(bind, d.regions[r]); push!(cuts, "$(d.regions[r]) $what $(sig(x)) to $(sig(y))"))
     for r in 1:R
         gos, hh = at(r, :corp_gross_os), at(r, :hh_gross_os)
         if !(isfinite(gos) && isfinite(hh) && isfinite(base[r]) && gos > 0)
@@ -246,27 +333,35 @@ function corporate_rates(d::MacroData, opts::ModelOptions)
         tx = at(r, :corp_income_tax)
         isfinite(tx) || push!(part, d.regions[r])
         tr = isfinite(tx) ? clamp(tx / gos, 0.0, 1.0) : 0.0
+        isfinite(tx) && held(r, "tax", tx / gos, tr)
         if opts.corporate_distribution === :residual
             sv = at(r, :corp_gross_saving)
             isfinite(sv) || push!(part, d.regions[r])
             sc[r] = isfinite(sv) ? max(sv / gos, 0.0) : 0.0
-            sc[r] > 1 - tr && (push!(bind, d.regions[r]); sc[r] = 1 - tr)
+            isfinite(sv) && held(r, "saving", sv / gos, sc[r])
+            sc[r] > 1 - tr && (held(r, "saving", sc[r], 1 - tr); sc[r] = 1 - tr)
             pay[r] = 1 - tr - sc[r]
         else
             dist = at(r, :corp_dist_paid) - at(r, :corp_dist_received)
             isfinite(dist) || push!(part, d.regions[r])
             pay[r] = isfinite(dist) ? clamp(dist / gos, 0.0, 1 - tr) : 0.0
-            isfinite(dist) && dist / gos != pay[r] && push!(bind, d.regions[r])
+            isfinite(dist) && held(r, "distributions", dist / gos, pay[r])
             sc[r] = 1 - tr - pay[r]
         end
-        # a capital-income wedge takes its rate off the corporate one; the rates are on the net rental
+        # a capital-income wedge takes its rate off the corporate one; rates are on the net rental
         tc[r] = max(tr - (1 - kapf[r]), 0.0) / kapf[r]
+        isfinite(tx) &&
+            held(r, "tax net of the capital-income rate", (tr - (1 - kapf[r])) / kapf[r], tc[r])
         if opts.corporate_distribution === :residual
             sc[r] /= kapf[r]; pay[r] = max(1 - tc[r] - sc[r], 0.0)
+            held(r, "distributions on the net rental", 1 - tc[r] - sc[r], pay[r])
         else
             pay[r] /= kapf[r]; sc[r] = max(1 - tc[r] - pay[r], 0.0)
+            held(r, "saving on the net rental", 1 - tc[r] - pay[r], sc[r])
         end
         sc[r] *= kapf[r]
+        v = _corporate_share_raw(d, opts, kappa, pay, tc, base, r)
+        held(r, "household profit share", v, clamp(v, 0.0, 1.0))
     end
     isempty(miss) || @warn "corporate_account = :$acct: no corporate surplus for \
         $(join(miss, ", ")); its household keeps the loaded profit share" maxlog = 1
@@ -275,18 +370,21 @@ function corporate_rates(d::MacroData, opts::ModelOptions)
     isempty(part) || @warn "corporate_account = :$acct: a corporate item is missing for \
         $(join(unique(part), ", ")); that margin is zero" maxlog = 1
     isempty(bind) || @warn "corporate_account = :$acct: the corporate margins leave the surplus \
-        for $(join(bind, ", ")), truncated" maxlog = 1
+        for $(join(unique(bind), ", ")), truncated: $(join(cuts, "; "))" maxlog = 1
     return (kappa = kappa, pay = pay, tc = tc, sc = sc, base = base)
 end
 
 "Household profit share per source under the corporate account, the loaded share elsewhere."
 function corporate_share(d::MacroData, opts::ModelOptions, cr)
-    hh(r) = d.accounts_r[r, findfirst(==(:hh_gross_os), ACCOUNT_ITEMS)]
-    resid = opts.corporate_tax_basis === :residence
     return [cr.kappa[r] > 0 ?
-            clamp(hh(r) / cr.base[r] + cr.kappa[r] * (cr.pay[r] + (resid ? cr.tc[r] : 0.0)), 0.0, 1.0) :
+            clamp(_corporate_share_raw(d, opts, cr.kappa, cr.pay, cr.tc, cr.base, r), 0.0, 1.0) :
             d.pish_r[r] for r in eachindex(d.regions)]
 end
+
+"Region r's household profit share under the corporate account, before it is held in [0, 1]."
+_corporate_share_raw(d, opts, kappa, pay, tc, base, r) =
+    d.accounts_r[r, findfirst(==(:hh_gross_os), ACCOUNT_ITEMS)] / base[r] +
+    kappa[r] * (pay[r] + (opts.corporate_tax_basis === :residence ? tc[r] : 0.0))
 
 "Benchmark corporate tax at source and by owner, and the retention by owner."
 function corporate_flows(d::MacroData, opts::ModelOptions)
@@ -310,11 +408,9 @@ function _check_net_carve(d::MacroData, opts::ModelOptions, kappa, anchor::Symbo
     # the held rule income moves where the gross or the net production income tops the floor
     live(r) = kappa[r] == 0 || held && !d.sav_rate_given[r] && d.bhi_r[r] - d.wedge_r[r] +
               max(d.accounts_net_r[r], 0.0) > rule_floor(d, r)
-    isempty(net) || any(live, net) || refuse("accounts_foreign = :net nets the profit share \
-        that corporate_account = :$(opts.corporate_account) replaces in \
-        $(join(d.regions[net], ", ")), every region it netted, and no rule income held under \
-        ownership_anchor = :wedge and an identity ownership keeps it; load the data with \
-        accounts_foreign = :gross")
+    isempty(net) || any(live, net) || refuse("accounts_foreign = :net nets the profit share that \
+        corporate_account = :$(opts.corporate_account) replaces in $(join(d.regions[net], ", ")); \
+        load the data with accounts_foreign = :gross")
     return nothing
 end
 
@@ -361,7 +457,7 @@ function capital_tax_rates(d::MacroData, opts::ModelOptions)
             $(join(miss, ", ")), untaxed" maxlog = 1
         v = replace(v, NaN => 0.0)
     else
-        p isa Symbol && refuse("unknown capital_tax $p")
+        p isa Symbol && check_option(p, :capital_tax)
         v = _region_vec(p, R)
     end
     all(0 .<= v .< 1) || refuse("capital_tax rates must lie in [0, 1)")
@@ -381,7 +477,7 @@ function payroll_rates(d::MacroData, opts::ModelOptions)
             $(join(first.(miss), ", ")); using zero" maxlog = 1
         return r
     end
-    p isa Symbol && refuse("unknown payroll_tax $p")
+    p isa Symbol && check_option(p, :payroll_tax)
     v = _region_vec(p, length(d.regions))
     all(0 .<= v .< 1) || refuse("payroll_tax rates must lie in [0, 1)")
     return v
@@ -409,6 +505,69 @@ _lab_uniform(m::AbstractMatrix, name) = all(allequal, eachrow(m)) ||
 _lab_field(x, ax::Symbol, R::Int, K::Int, by_skill::Bool, name) =
     (m = _lab_matrix(x, ax, R, K); by_skill || _lab_uniform(m, name); m)
 
+"Behavioural (region, skill) cells whose wage clears at ur0, a wage curve with beta = Inf."
+function wage_clears(d::MacroData, opts::ModelOptions, beta = opts.labour.beta)
+    by_skill = opts.labour_slack == :by_skill
+    m = _lab_field(beta, labour_axis(opts), length(d.regions), length(d.skills), by_skill,
+                   "labour beta")
+    beh(r) = opts.behavioural_regions === nothing || r in opts.behavioural_regions
+    return [beh(r) && isinf(m[ri, k]) for (ri, r) in enumerate(d.regions), k in axes(m, 2)]
+end
+
+"The BETA a cell carries: a clearing cell's is a placeholder its constraint never reads."
+_finite_beta(b) = isinf(b) ? 0.0 : b
+
+"Whether beta = Inf clears every behavioural cell, leaving no wage curve in the model."
+_all_clear(d, opts, clr) = all(all(clr[ri, :]) for (ri, r) in enumerate(d.regions)
+                               if opts.behavioural_regions === nothing ||
+                                  r in opts.behavioural_regions)
+
+"Refuse a curve setting off its inert value where beta = Inf clears; returns the clearing cells."
+function _check_clearing(d, opts, lc::LabourClosure)
+    clr = wage_clears(d, opts, lc.beta)
+    by_skill = opts.labour_slack == :by_skill
+    lax, R, K = labour_axis(opts), length(d.regions), length(d.skills)
+    cells(m, v) = join(unique(by_skill ? "$(d.regions[ri]) $(d.skills[k])" : d.regions[ri]
+                              for ri in 1:R, k in 1:K if clr[ri, k] && m[ri, k] != v), ", ")
+    a = cells(_lab_field(lc.alpha, lax, R, K, by_skill, "labour alpha"), 0.0)
+    isempty(a) || refuse("labour alpha persists a wage curve, and beta = Inf in $a clears \
+        the wage at ur0 with no curve to persist; set alpha = 0 there")
+    s = cells(_lab_field(lc.sigma, lax, R, K, by_skill, "labour sigma"), 1.0)
+    isempty(s) || refuse("labour sigma indexes a wage curve to prices, and beta = Inf in $s \
+        clears the wage at ur0 with no curve to index; set sigma = 1 there")
+    g = cells(_lab_field(lc.gamma, lax, R, K, by_skill, "labour gamma"), 0.0)
+    isempty(g) || refuse("labour gamma sets the inflation expectations of a wage curve, and \
+        beta = Inf in $g clears the wage at ur0 with no curve to expect them; set gamma = 0 \
+        there")
+    _all_clear(d, opts, clr) || return clr
+    lc.wedge === LabourClosure().wedge || refuse("wedge = :$(lc.wedge) puts the net wage in \
+        the wage curve, and beta = Inf clears every behavioural cell at ur0 with no curve to \
+        read it; drop it, or give beta a finite value where the wedge should act")
+    isequal(opts.ur_floor, ModelOptions().ur_floor) || refuse("ur_floor bounds the \
+        unemployment rate a wage curve moves, and beta = Inf holds every behavioural cell at \
+        ur0, above its floor; drop it, or give beta a finite value where the floor should act")
+    return clr
+end
+
+"Refuse a run setting only a wage curve reads where beta = Inf clears every behavioural cell."
+function _check_clearing_run(opts, dyn, d)
+    _all_clear(d, opts, wage_clears(d, opts)) || return
+    # participation, elastic passive supply and the migration wage signal read the deflator
+    part = opts.participation !== :fixed
+    pasel = opts.passive_labour === :elastic && opts.behavioural_regions !== nothing &&
+            any(!in(opts.behavioural_regions), d.regions)
+    migw = dyn.migration !== :none && any(!=(0), dyn.mig_wage_elast)
+    part || pasel || migw || opts.labour.deflator === LabourClosure().deflator ||
+        refuse("deflator = :$(opts.labour.deflator) has no reader: beta = Inf clears every cell, \
+            and no participation, passive supply or migration signal is on; drop it")
+    migx = migw && dyn.mig_wage_basis === :efficiency
+    part || pasel || migx || dyn.labour_index === DynOptions().labour_index ||
+        refuse("labour_index = :$(dyn.labour_index) sets the efficiency unit of a wage curve, \
+            participation, elastic passive supply or migration's wage signal; beta = Inf clears \
+            all behavioural cells, and the rest are off; drop it")
+    return
+end
+
 "Observed income-tax rate on rule income per region, NaN where absent."
 function observed_income_tax(d::MacroData, opts::ModelOptions)
     check_option(opts.income_tax_scaling, :income_tax_scaling)
@@ -435,7 +594,7 @@ function income_tax_rates(d::MacroData, opts::ModelOptions)
             $(join(first.(miss), ", ")); using zero" maxlog = 1
         return r
     end
-    t isa Symbol && refuse("unknown income_tax $t")
+    t isa Symbol && check_option(t, :income_tax)
     v = _region_vec(t, length(d.regions))
     all(0 .<= v .< 1) || refuse("income_tax rates must lie in [0, 1)")
     return v
@@ -575,7 +734,7 @@ function ur0_matrix(d::MacroData, opts::ModelOptions)
             using UR0_DEFAULT = $UR0_DEFAULT" maxlog = 1
         u = ifelse.(isnan.(d.ur_rate_rk), repeat(ur, 1, K), d.ur_rate_rk)
     end
-    u isa Symbol && refuse("unknown ur0 $u")
+    u isa Symbol && check_option(u, :ur0)
     m = _lab_matrix(u, labour_axis(opts), R, K)
     by_skill || all(allequal, eachrow(m)) ||
         refuse("labour_slack = :regional reads one rate per region, skill columns differ")
@@ -595,9 +754,13 @@ function ur_floor_matrix(d::MacroData, opts::ModelOptions)
         miss = d.skills[[all(isnan, c) for c in eachcol(d.ur_floor_rk)]]
         isempty(miss) || @warn "ur_floor = :data: no floor for $(join(miss, ", ")); only \
             UR_FLOOR bounds them" maxlog = 1
+        fw = d.loaded.floor_weights
+        isempty(fw) || @warn "ur_floor = :data: no heads in a skill group's tiers, so its \
+            members' differing floors are weighted otherwise: $(join(fw, ", ")); give \
+            emp_<tier> there" maxlog = 1
         f = d.ur_floor_rk
     end
-    f isa Symbol && refuse("unknown ur_floor $f")
+    f isa Symbol && check_option(f, :ur_floor)
     m = _lab_matrix(f, :skill, R, K)
     all(x -> isnan(x) || 0 <= x < 1, m) || refuse("ur_floor must lie in [0, 1), NaN for none")
     return m
@@ -609,23 +772,32 @@ regional_ur_floor(F) = [all(isnan, f) ? NaN : maximum(filter(!isnan, f)) for f i
 "Lower bound on UR or URS for floor `f`, at least UR_FLOOR."
 _ur_bound(f) = isnan(f) ? UR_FLOOR : max(UR_FLOOR, f)
 
-"Behavioural cells floored above UR_FLOOR as (region, tier, floor); tier `nothing` if regional."
-function floored_cells(d::MacroData, opts::ModelOptions)
+"Wage-curve cells floored above UR_FLOOR as (region, tier, floor); tier `nothing` if regional."
+function floored_cells(d::MacroData, opts::ModelOptions, beta = opts.labour.beta;
+                       all_cells = false)
     F = ur_floor_matrix(d, opts)
     by_skill = opts.labour_slack == :by_skill
     G = by_skill ? F : regional_ur_floor(F)
     beh(r) = opts.behavioural_regions === nothing || r in opts.behavioural_regions
+    # a cell clearing at ur0 sits above its floor, which never binds there
+    clr = all_cells ? falses(length(d.regions), length(d.skills)) : wage_clears(d, opts, beta)
     acts(f) = !isnan(f) && f > UR_FLOOR
     by_skill || return [(r, nothing, G[ri]) for (ri, r) in enumerate(d.regions)
-                        if beh(r) && acts(G[ri])]
+                        if beh(r) && !clr[ri, 1] && acts(G[ri])]
     return [(r, k, G[ri, ki]) for (ri, r) in enumerate(d.regions) if beh(r)
-            for (ki, k) in enumerate(d.skills) if acts(G[ri, ki])]
+            for (ki, k) in enumerate(d.skills) if !clr[ri, ki] && acts(G[ri, ki])]
 end
 
-"Refuse `floor_lag = :lifted` where no behavioural cell carries a floor above UR_FLOOR."
-_check_floor_lag(d, opts, lc) = lc.floor_lag === :lifted && isempty(floored_cells(d, opts)) &&
+"Refuse `floor_lag = :lifted` where no wage-curve cell carries a floor above UR_FLOOR."
+function _check_floor_lag(d, opts, lc)
+    lc.floor_lag === :lifted && isempty(floored_cells(d, opts, lc.beta)) || return false
+    isempty(floored_cells(d, opts, lc.beta; all_cells = true)) && refuse("floor_lag = :lifted \
+        re-solves a period with its unemployment floors lifted, and no behavioural region here \
+        carries a floor above the solver guard UR_FLOOR; drop it")
     refuse("floor_lag = :lifted re-solves a period with its unemployment floors lifted, and \
-        no behavioural region here carries a floor above the solver guard UR_FLOOR; drop it")
+        each floored cell here clears its wage at ur0 under beta = Inf, where no floor binds; \
+        drop it")
+end
 
 "Per-region government, investment and inventory budgets, import content and deficits."
 function public_budgets(d::MacroData, opts::ModelOptions)
@@ -663,10 +835,12 @@ function national_budgets(d::MacroData)
     pos(v) = sum(x for x in net(v) if x > 0; init = 0.0)
     dsk(v) = sum(-x for x in net(v) if x < 0; init = 0.0)
     imp(m) = sum(national_imports(m))
+    rel = national_import_release
     return (g = pos(d.gov_r) + imp(d.m_g0) + sum(public_take(d.tg0, d.gov_r, d.m_g0)),
             i = pos(d.inv_r) + imp(d.m_i0) + sum(public_take(d.ti0, d.inv_r, d.m_i0)),
             n = pos(d.invnt_r) + imp(d.m_n0),
-            dg = dsk(d.gov_r), di = dsk(d.inv_r), dn = dsk(d.invnt_r))
+            dg = dsk(d.gov_r) + rel(d.m_g0), di = dsk(d.inv_r) + rel(d.m_i0),
+            dn = dsk(d.invnt_r) + rel(d.m_n0))
 end
 
 "A netted national row's positive part, shared over each buying region's positive cells."
@@ -683,15 +857,21 @@ function national_imports(m)
     return t > 0 ? t .* p ./ sum(p) : zero(p)
 end
 
+"A national import leg's net sale outside the system, released like a netted negative row."
+national_import_release(m) = max(-sum(m), 0.0)
+
 "What each region's public demand buys of a column: its positive cells, or its national share."
 public_cells(v, pub) = pub ? max.(v, 0.0) : national_cells(v)
 
 "Household gross-up per region, basic-price consumption bundle to what the household pays."
 gross_up(d::MacroData) =
-    [d.c0_r[r] / max(sum(@view d.cons0[:, r]), 1e-9) for r in eachindex(d.regions)]
+    [_per_base(d.c0_r[r], sum(@view d.cons0[:, r]),
+               () -> "the household spending of $(d.regions[r])")
+     for r in eachindex(d.regions)]
 
 "Household spending over its basic-price purchases inside the system, k_r."
-cons_spend_factor(d::MacroData, ri) = 1 + d.m_c0[ri] / max(sum(@view d.cons0[:, ri]), 1e-9)
+cons_spend_factor(d::MacroData, ri) = 1 + _per_base(d.m_c0[ri], sum(@view d.cons0[:, ri]),
+                                                     "the household's purchases from outside")
 
 "Extra-system share of region ri's basic-price household bundle, zero without the external account."
 cons_import_share(d::MacroData, opts::ModelOptions, ri) =
@@ -709,4 +889,188 @@ resolved(d::MacroData, opts::ModelOptions) = (
     sectk = opts.capital_market == :sectoral,
     capk_cet = opts.capital_market == :cet,
     resd = opts.external.residual == "" ? d.regions[end] : opts.external.residual,
-    gu = gross_up(d))
+    gu = gross_up(d),
+    # what each data-driven :auto option became, with the regions lacking the datum it reads
+    auto = _auto_record(d, opts),
+    loaded = d.loaded)
+
+"The (base good, region) cells without their own origin elasticity, as `region good`."
+_arm_filled(d::MacroData) =
+    ["$(d.regions[c[2]]) $(base_goods(d)[c[1]])" for c in findall(isnan, d.arm_sigma_m)]
+
+"What the data-driven `:auto` options become on `d`, each with the regions lacking its datum."
+function _auto_record(d::MacroData, opts::ModelOptions)
+    # read without the build's option checks, so a read-out reports and never refuses
+    av = opts.armington_values === :auto ? _arm_auto(d, opts, _arm_nest(d, opts)) :
+         opts.armington_values
+    rg(m) = d.regions[m]
+    paid = .!isnan.(d.pay_tax_rate_r)
+    at(k) = d.accounts_r[:, findfirst(==(k), ACCOUNT_ITEMS)]
+    fund, nocfc = _depreciation_fund_auto(opts, d)
+    return (benefit_share = (value = benefit_share_of(d, opts),
+                             unobserved = rg(paid .& isnan.(d.benefit_rate_r))),
+            armington_values = (value = av,
+                                unobserved = rg(vec(any(isnan, d.arm_sigma_m; dims = 1))),
+                                filled = av === :filled ? _arm_filled(d) : String[]),
+            depreciation_fund = (value = fund, unobserved = nocfc),
+            tax_shed = (value = d.loaded.tax_shed,
+                        unobserved = d.loaded.tax_shed === :none ? String[] :
+                                     rg(.!(isfinite.(at(:tot_gross_os)) .&
+                                           isfinite.(at(:tot_comp))))),
+            consumption_prices = (value = d.loaded.consumption_prices, unobserved = String[]))
+end
+
+# the purchases a duty may fall on, in the order duty_legs reads them
+const DUTY_USERS = (:intermediate, :consumption, :government, :investment, :inventory)
+
+"The users a build levies a duty on: the tariff's and border duty's legs, and import_duty's buyers."
+function duty_users(d::MacroData, opts::ModelOptions)
+    tau = opts.armington !== :none && !isempty(opts.tariff) || !isempty(cbam_cells(d, opts))
+    u = tau ? [k for (k, on) in zip(DUTY_USERS, duty_legs(opts)) if on] : Symbol[]
+    isempty(opts.import_duty) || :intermediate in u || pushfirst!(u, :intermediate)
+    return u
+end
+
+"Whether a duty reaches intermediate, consumption, government, investment, inventory purchases."
+function duty_legs(opts::ModelOptions)
+    sc, reg, pub = arm_scope(opts), opts.armington === :region, opts.public_agents === :regional
+    fin(c) = pub || reg ? c in sc : national_nested(opts, c)
+    return (:intermediate in sc, :consumption in sc, fin(:government),
+            fin(:investment), _inventory_leg(opts, sc, pub))
+end
+
+"Whether inventory purchases carry a duty: a regional agent's, or a national one's legs."
+_inventory_leg(opts::ModelOptions, sc, pub) =
+    :inventory in sc && (pub || national_nested(opts, :inventory))
+
+"Duty rates at the solve: per variety and buying region, per sector's imports, household fuel levy."
+function _duty_rates(dc)
+    (; mm, M, d, S, nS, R, Rg, dyn, has_cbam, CBK, cbase, hhfuel, hhlevy, emb, cbkg, hhkgp) = dc
+    o = mm.opts
+    tau, md = zeros(nS, R), zeros(nS)
+    for (k, r0) in o.tariff
+        tau[findfirst(==(k[1]), S), findfirst(==(k[2]), Rg)] +=
+            dyn.tariff === nothing ? r0 : value(M[:TARIFF][k])
+    end
+    p = !has_cbam ? 0.0 : cbkg()
+    for (i, rb) in CBK
+        tau[i, rb] += p * cbase[i] / d.x0[i] * emb(i)
+    end
+    for (sn, r0) in o.import_duty
+        md[findfirst(==(sn), S)] = dyn.import_duty === nothing ? r0 : value(M[:MDUTY][sn])
+    end
+    hh = [hhfuel && hhlevy ? hhkgp(ri) : 0.0 for ri in eachindex(Rg)]
+    return (; tau, md, hh, legs = duty_legs(o))
+end
+
+"No duty and no household fuel levy, the rates of a build that raises neither."
+_no_duty(nS, R, opts) = (tau = zeros(nS, R), md = zeros(nS), hh = zeros(R), legs = duty_legs(opts))
+
+"Rates `b` copied into the held rates `a`."
+_copy_duty!(a, b) = (a.tau .= b.tau; a.md .= b.md; a.hh .= b.hh; a)
+
+"Each sector's duty on its intermediate purchases at prices P and pm and duty rates du."
+_duty_int(d, fl, P, pm, du) =
+    [(du.legs[1] ? sum(du.tau[i, d.region_of[j]] * P[i, d.region_of[j]] * fl.Z[i, j]
+                       for i in axes(fl.Z, 1)) : 0.0) + du.md[j] * pm[j] * fl.mq[j]
+     for j in axes(fl.Z, 2)]
+
+"Each buying region's duty on final purchases by category, inventories in the fourth, at P."
+_duty_final(fl, P, du) =
+    [du.legs[k + 1] ? sum(du.tau[i, x] * P[i, x] * (k == 4 ? fl.Fn[i, x] : fl.F[i, x, k])
+                          for i in axes(fl.F, 1)) : 0.0
+     for x in axes(fl.F, 2), k in 1:4]
+
+"Each region's net, gross exports and gross imports at current prices, in and out of the system."
+function _trade_nominal(dc, fl, P, pm, pfx)
+    (; M, R, S, nS, d, sc, rowdem, keep_external) = dc
+    # each region's gross purchases of each variety; a release is the holder's own supply
+    U = dropdims(sum(fl.F, dims = 3), dims = 3) .+ fl.Fn
+    for j in 1:nS
+        U[:, d.region_of[j]] .+= view(fl.Z, :, j)
+    end
+    for v in (d.gov_r, d.inv_r, d.invnt_r), rb in 1:R, i in 1:nS
+        v[i, rb] < 0 && (U[i, rb] += v[i, rb] * sc[rb])
+    end
+    xm, xg, mg = zeros(R), zeros(R), zeros(R)
+    for i in 1:nS, rb in 1:R
+        ri = d.region_of[i]
+        ri == rb && continue
+        xm[ri] += P[i, rb] * U[i, rb]
+        xm[rb] -= P[i, rb] * U[i, rb]
+        xg[ri] += P[i, rb] * U[i, rb]
+        mg[rb] += P[i, rb] * U[i, rb]
+    end
+    if keep_external
+        for i in 1:nS
+            ri = d.region_of[i]
+            if d.exp0[i] > 0
+                e = value(rowdem[S[i]]) * value(M[:PD][S[i]])
+                xm[ri] += e
+                xg[ri] += e
+            end
+            xm[ri] -= pm[i] * fl.mq[i]
+            mg[ri] += pm[i] * fl.mq[i]
+        end
+        fm = pfx .* (vec(sum(fl.Fm, dims = 2)) .+ fl.Fnm)
+        xm .-= fm
+        mg .+= fm
+    end
+    return (; xm, xg, mg)
+end
+
+"Each region's spending at current purchasers' prices by category; past C, regional agents only."
+function _spending_nominal(dc, tr)
+    (; mm, M, Rg, R, pb, IVR, sc, relq, relv, hhlev, hhcarb, pub) = dc
+    c = [_cbud(mm, Rg[ri]) + hhlev(Rg[ri]) + hhcarb(ri) for ri in 1:R]
+    pub || return (; c)
+    act(p, b, a, ri) = value(M[p][Rg[ri]]) * b[ri] * value(M[a][Rg[ri]])
+    g = [act(:PG, pb.g, :GA, ri) - relv(relq.g[ri]) * sc[ri] for ri in 1:R]
+    i = [act(:PINV, pb.i, :IA, ri) - relv(relq.i[ri]) * sc[ri] for ri in 1:R]
+    n = [(ri in IVR ? act(:PNV, pb.n, :NVA, ri) : 0.0) - relv(relq.n[ri]) * sc[ri] for ri in 1:R]
+    return (; c, g, i, n, x = tr.xg, m = tr.mg)
+end
+
+"The system's exports and imports at current prices: across its outer border, none within."
+function _external_nominal(dc, fl, pm, pfx)
+    (; M, S, nS, d, rowdem, keep_external, pub, natfx, nb, scn) = dc
+    keep_external || return (0.0, 0.0)
+    x = sum(value(rowdem[S[i]]) * value(M[:PD][S[i]]) for i in 1:nS if d.exp0[i] > 0;
+            init = 0.0)
+    m = sum(pm[i] * fl.mq[i] for i in 1:nS; init = 0.0) + pfx * (sum(fl.Fm) + sum(fl.Fnm))
+    # a national stock activity's import content, which no regional column holds
+    if !pub && nb.n > 0
+        q = natfx !== nothing && haskey(natfx, :NVA) ? sum(value, natfx[:NVA]) :
+            sum(national_imports(d.m_n0)) * value(M[:NVA])
+        m += pfx * q
+    end
+    pub || (m -= pfx * scn[] * sum(national_import_release, (d.m_g0, d.m_i0, d.m_n0)))
+    return (x, m)
+end
+
+"The national agents' spending at current purchasers' prices, less releases at their prices."
+function _national_spending(dc)
+    (; M, nb, relq, relv, scn) = dc
+    act(p, b, a) = value(M[p]) * b * value(M[a])
+    return (g = act(:PG, nb.g, :GA) - relv(relq.g[1]) * scn[],
+            i = act(:PINV, nb.i, :IA) - relv(relq.i[1]) * scn[],
+            n = (nb.n > 0 ? act(:PNV, nb.n, :NVA) : 0.0) - relv(relq.n[1]) * scn[])
+end
+
+"The system's spending at current purchasers' prices by category, and its outer trade."
+function _aggregate_nominal(dc, fl, pm, pfx, sp)
+    x, m = _external_nominal(dc, fl, pm, pfx)
+    pb = dc.pub ? (g = sum(sp.g), i = sum(sp.i), n = sum(sp.n)) : _national_spending(dc)
+    return (c = sum(sp.c), pb..., x, m)
+end
+
+"Each region's spending at current purchasers' prices, C + G + I + N + X - M, regional agents."
+function _expenditure_nominal(dc, fl, P, pm, pfx; tr = _trade_nominal(dc, fl, P, pm, pfx))
+    @boxed (; mm, M, Rg, R, pb, IVR, sc, relq, relv, hhlev, hhcarb) = dc
+    xm = tr.xm
+    act(p, b, a, ri) = value(M[p][Rg[ri]]) * b[ri] * value(M[a][Rg[ri]])
+    return [_cbud(mm, Rg[ri]) + hhlev(Rg[ri]) + hhcarb(ri) + act(:PG, pb.g, :GA, ri) +
+            act(:PINV, pb.i, :IA, ri) + (ri in IVR ? act(:PNV, pb.n, :NVA, ri) : 0.0) -
+            (relv(relq.g[ri]) + relv(relq.i[ri]) + relv(relq.n[ri])) * sc[ri] + xm[ri]
+            for ri in 1:R]
+end

@@ -68,10 +68,9 @@ function _spec_fiscal(d, bld)
             which capital_tax = :none does not build; set a benchmark rate (0.0 builds \
             the wedge at a zero rate)")
     fis_kap && fscope == :regional && opts.tax_incidence != :source_region &&
-        refuse("a per-region capital instrument clears its own budget only where its \
-            receipts stay in the region, and :national_pool splits them by spending \
-            share, leaving one effective instrument; set tax_incidence = \
-            :source_region or fiscal_scope = :national")
+        refuse("a per-region capital instrument needs its receipts kept in the region, which \
+            :national_pool does not do; set tax_incidence = :source_region or fiscal_scope = \
+            :national")
     obs = opts.fiscal_tax_form === :scale && !scaled
     fis_ty && all(iszero, obs ? d.tax0 .- d.tax_floor0 : d.ty0) &&
         refuse("fiscal_instrument = :ty scales the $(obs ? "observed " : "")benchmark \
@@ -83,20 +82,12 @@ function _spec_fiscal(d, bld)
         refuse("fiscal_instrument = :payroll clears the budget with the payroll wedge, \
             which payroll_tax = :none does not build; set a benchmark rate (0.0 builds \
             the wedge at a zero rate)")
-    bal && opts.fiscal_instrument == :payroll && fscope == :regional &&
+    # pooled, each rate's receipts reach every budget in one ratio; prices alone tell rates apart
+    bal && opts.fiscal_instrument in (:payroll, :ty, :tc) && fscope == :regional &&
         opts.tax_incidence != :source_region &&
-        refuse("a per-region payroll instrument clears its own budget only where its \
-            receipts stay in the region, and :national_pool splits them by spending \
-            share, leaving one effective instrument; set tax_incidence = \
-            :source_region or fiscal_scope = :national")
-    # ty and tc keep a region-specific price channel, so the map is ill-conditioned, not singular
-    bal && opts.fiscal_instrument in (:ty, :tc) && fscope == :regional &&
-        opts.tax_incidence != :source_region &&
-        @warn "a per-region $(opts.fiscal_instrument) instrument raises receipts that \
-            :national_pool splits across every government by spending share, so the \
-            instruments differ only through their own price effects and the system is \
-            badly conditioned; set tax_incidence = :source_region or \
-            fiscal_scope = :national" maxlog = 1
+        refuse("a per-region $(opts.fiscal_instrument) instrument needs its receipts kept in the \
+            region, which :national_pool does not do; set tax_incidence = :source_region or \
+            fiscal_scope = :national")
     return (; bal, fscope, fis_ty, fis_tc, fis_ls, fis_kap, tyheld)
 end
 
@@ -135,6 +126,7 @@ function _spec_wage(d, bld)
     sigmam = labm(opts.labour.sigma, "labour sigma")
     labm(opts.labour.alpha, "labour alpha")
     labm(opts.labour.gamma, "labour gamma")
+    _check_clearing(d, opts, opts.labour)
     elcm = _lab_matrix(opts.esub_lab_cet, lax, length(d.regions), NSK)
     opts.part_elasticity isa AbstractVector &&
         length(opts.part_elasticity) != length(d.regions) &&
@@ -170,8 +162,8 @@ function _spec_income(d, bld)
             corporate_account")
     opts.corporate_saving === :pool &&
         (opts.ownership_anchor !== :recalibrate || any(d.sav_rate_given)) &&
-        refuse("corporate_saving = :pool needs ownership_anchor = :recalibrate and no given savings \
-            rate, the retention leaving the pool only through a re-solved rule income")
+        refuse("corporate_saving = :pool needs ownership_anchor = :recalibrate and no given \
+            savings rate, the retention leaving the pool only through a re-solved rule income")
     d = _carve_ownership(d, own, opts.ownership_anchor)
     ktx0 = capital_tax_rates(d, opts)
     kapf = 1 .- ktx0
@@ -220,6 +212,20 @@ function _spec_sets(bld)
     isempty(unbilled) || refuse("no wage bill for the heads of $(join(unbilled, ", ")), so no \
         wage curve there clears a labour market; give them a wage bill or name the other regions \
         in behavioural_regions")
+    # a tier, or a :cet sector cell, is priced apart only here; the load keeps a tier it would empty
+    fl, sc = FACTOR_MARKET_FLOOR, d.scale == 1 ? "" : " or load with a scale below $(d.scale)"
+    thin = opts.skills ? [(r, k, v) for r in Rg for (ki, k) in enumerate(d.skills)
+                          for v in (sum(d.l0_skill[Jr[r], ki]),) if 0 < v < fl] : []
+    isempty(thin) || ((r, k, v) = first(thin); refuse("the $k labour income of $r, $v, is below \
+        the solver's resolution (factor_market_floor = $fl), so its market's price would be \
+        unresolved; merge $r into another region in the table or set skills = false$sc"))
+    lcells = opts.labour_mobility !== :cet ? [] :
+             opts.skills ? [(j, "$k labour", d.l0_skill[j, ki]) for r in Rg for j in Jr[r]
+                            for (ki, k) in enumerate(d.skills) if 0 < d.l0_skill[j, ki] < fl] :
+             [(j, "labour", d.l0[j]) for r in Rg for j in Jr[r] if 0 < d.l0[j] < fl]
+    isempty(lcells) || ((j, k, v) = first(lcells); refuse("the $k of $(d.sectors[j]), $v, is below \
+        the solver's resolution (factor_market_floor = $fl), so labour_mobility = :cet cannot \
+        price it; set labour_mobility = :perfect or merge its region into another in the table$sc"))
     gu = cfg.gu
     fxbig = FX_ENDOWMENT * d.xtot
     return (; S, Rg, U0, ridx, u0, BG, n, R, CTG, corptax, resid, BRG, PRG, beh, pasel, rg, Jr,
@@ -256,10 +262,9 @@ function _check_fiscal_base(bld)
         neg = fscope == :regional ?
               [Rg[r] for r in 1:R if sum(tb[sectors_in(d, r)]) <= 0] :
               (sum(tb) > 0 ? String[] : ["the world"])
-        isempty(neg) || refuse("fiscal_instrument = :ty scales benchmark output taxes \
-            whose $(held ? "observed " : "")net base is not positive in $(join(neg, ", ")), \
-            so scaling moves revenue the wrong way; use fiscal_tax_form = :additive, another \
-            instrument, or fiscal_scope = :national")
+        isempty(neg) || refuse("fiscal_instrument = :ty scales output taxes whose \
+            $(held ? "observed " : "")net base is not positive in $(join(neg, ", ")); use \
+            fiscal_tax_form = :additive, another instrument, or fiscal_scope = :national")
     end
     if fis_tc && opts.fiscal_tax_form == :scale && fscope == :regional
         zr = [Rg[r] for r in 1:R if iszero(d.tc0[r])]
@@ -272,8 +277,7 @@ end
 "Production-form options, checked, and the capped sectors."
 function _spec_production(bld)
     (; opts, S) = bld
-    opts.cap_sectors isa Symbol && opts.cap_sectors !== :all &&
-        refuse("unknown cap_sectors $(opts.cap_sectors)")
+    opts.cap_sectors isa Symbol && check_option(opts.cap_sectors, :cap_sectors)
     CAPS = opts.cap_sectors === :all ? S : opts.cap_sectors
     check_option(opts.production, :production)
     check_option(opts.productivity_form, :productivity_form)
@@ -312,7 +316,8 @@ function _spec_armington(bld)
             nests to split; set armington = :cell or :region")
     scope = arm_scope(opts)
     for c in scope
-        c in OPTION_VALUES.armington_scope || refuse("unknown armington_scope entry $c")
+        c in OPTION_VALUES.armington_scope_entry || refuse("unknown armington_scope entry \
+            $(repr(c)); pick from $(join(repr.(OPTION_VALUES.armington_scope_entry), ", "))")
     end
     check_option(opts.armington_parent, :armington_parent)
     opts.armington_parent === ModelOptions().armington_parent ||
@@ -336,9 +341,13 @@ function _spec_carbon(bld)
         refuse("ets_clearing selects how the permit price meets the cap, and \
             carbon = $(opts.carbon) caps nothing; set carbon = :ets")
     etsaux = opts.carbon == :ets && opts.ets_clearing === :auxiliary
-    etsaux && opts.carbon_hh &&
-        refuse("ets_clearing = :auxiliary pairs the permit price with a cap row that carries \
-            no household term; use ets_clearing = :secant or carbon_hh = false")
+    _check_row_scale(opts)
+    etsaux && opts.carbon_hh && isempty(opts.ets_segments) &&
+        opts.household_emissions !== :fuel &&
+        refuse("ets_clearing = :auxiliary clears the cap by a row, and the household's levy on \
+            household_emissions = :consumption is a lump sum each period's budget sets " *
+            "before the solve, out of reach of a price found inside it; set \
+            household_emissions = :fuel or ets_clearing = :secant")
     etsaux && opts.carbon_revenue == :household &&
         refuse("ets_clearing = :auxiliary pairs the permit price with the cap, and \
             rebating its receipts to the payer leaves the cap without an instrument")
@@ -359,19 +368,33 @@ function _spec_carbon(bld)
     opts.carbon_hh && all(iszero, d.co2_hh) &&
         refuse("carbon_hh prices household direct emissions (co2_hh), absent from this \
             dataset")
-    opts.carbon == :ets && opts.carbon_hh && opts.carbon_revenue == :household &&
-        opts.household_emissions === :fuel &&
-        refuse("carbon_hh counts the household's fuel CO2 inside the cap, and \
-            carbon_revenue = :household builds no price on it on the fuel base; set \
-            carbon_revenue = :government or household_emissions = :consumption")
+    opts.carbon == :tax && !any(d.co2 .> 0) &&
+        refuse("carbon = :tax prices emissions, and this dataset carries no co2; use a fixture \
+            exported with the emission satellites")
+    hhgap = d.loaded.co2_hh_missing
+    opts.carbon_hh && !isempty(hhgap) && @warn "carbon_hh: co2_hh_<region> is absent for \
+        $(join(hhgap, ", ")), so their household direct emissions are taken as zero and go \
+        unpriced; give the key to price them" maxlog = 1
+    opts.carbon == :tax && opts.carbon_hh && opts.carbon_revenue == :household &&
+        opts.household_emissions !== :fuel &&
+        refuse("carbon_hh with carbon_revenue = :household returns the household's levy to it, \
+            and on household_emissions = :consumption the levy is a lump sum on emissions " *
+            "that follow total spending, so the rebate cancels it and no price or quantity \
+            moves; set household_emissions = :fuel, where the household still turns from " *
+            "priced fuel, or carbon_revenue = :government")
+    check_option(opts.government_carbon, :government_carbon)
+    gc = opts.government_carbon
+    gc === :allocated || opts.carbon_hh && opts.household_emissions === :fuel ||
+        refuse("government_carbon = :$gc sets apart the government's direct CO2, which only \
+            the fuel base separates from the household's; set carbon_hh = true and \
+            household_emissions = :fuel")
     if opts.household_emissions === :fuel
         sh = hh_fuel_share(d)
         low = [ri for ri in eachindex(Rg) if sh[ri] < HH_FUEL_MAJORITY]
-        isempty(low) || @warn "household_emissions = :fuel: fuel is under half of the \
-            household's purchases of the goods carrying its CO2 in \
-            $(join(["$(Rg[ri]) ($(round(sh[ri], digits = 2)))" for ri in low], ", ")), so \
-            that CO2 and its levy move with the whole good; a fixture with the fuel rows as \
-            goods of their own places them on fuel alone" maxlog = 1
+        isempty(low) || @warn "household_emissions = :fuel: fuel is under half of the household's \
+            purchases of the goods carrying its CO2 in \
+            $(join(["$(Rg[ri]) ($(round(sh[ri], digits = 2)))" for ri in low], ", ")), so that CO2 \
+            and its levy move with the whole good" maxlog = 1
     end
     for rr in opts.cbam_regions
         rr in Rg || refuse("cbam_regions region $rr not in data")
@@ -386,7 +409,7 @@ function _spec_carbon(bld)
         all(r -> r in opts.cbam_regions, Rg) &&
             refuse("cbam_regions covers every region, leaving no outside origin to levy on")
     end
-    return (; etsaux)
+    return (; etsaux, seg = _spec_segments(opts, d, etsaux), permw = permit_weights(d, opts))
 end
 
 "Public agents and their benchmark budgets."
@@ -405,21 +428,27 @@ function _spec_public(bld)
     pub_regional || (opts.tax_incidence == :national_pool && opts.investment_pool == :national &&
                      opts.gov_scaling == :national) ||
         refuse("tax_incidence, investment_pool and gov_scaling divide the public agents across \
-            regions, and public_agents = :national has one government, one investor and one \
-            inventory agent for the world; set public_agents = :regional")
+            regions, and public_agents = :national has one of each for the world; set \
+            public_agents = :regional")
     pb = pub_regional ? public_budgets(d, opts) : nothing
     nb = pub_regional ? nothing : national_budgets(d)
     IVRG = pub_regional ? [Rg[r] for r in 1:R if pb.n[r] > 0] : String[]
     if pub_regional
         for r in 1:R
-            pb.n[r] > 0 || pb.dn[r] == 0 ||
+            pb.n[r] < 0 && pb.dn[r] == 0 &&
+                error("region $(Rg[r]) sells more inventory outside the system (import leg \
+                    $(d.m_n0[r])) than it stocks, so its inventory column is below zero; set \
+                    public_agents = :national, which nets the import legs over regions")
+            pb.n[r] > 0 || pb.dn[r] == 0 && pb.n[r] == 0 ||
                 error("region $(Rg[r]) destocks inventory but purchases none, so it has \
-                    no STOCK agent to carry the destocked supply as an endowment")
+                    no STOCK agent to carry the destocked supply as an endowment; set \
+                    public_agents = :national, which nets the inventory rows over regions")
         end
     else
         nb.n > 0 || nb.dn == 0 ||
             error("the netted inventory rows destock but purchase none, so there is no \
-                STOCK agent to carry the destocked supply as an endowment")
+                STOCK agent to carry the destocked supply as an endowment; give the \
+                inventory purchases or drop the destocking from the table")
     end
     return (; pub_regional, pb, nb, IVRG)
 end
@@ -444,64 +473,88 @@ function _spec_imports(bld)
             refuse("esub_imp nests the external import leg against the domestic \
                 intermediates, and this system carries no external import legs")
         opts.armington == :region && :intermediate in scope && any(mi_sectors(d, opts)) &&
-            refuse("esub_imp routes a sector's intermediates through its own nest over \
-                origin varieties, and armington = :region already counts them in the \
-                origin composites, so the base year cannot replicate; use \
-                armington = :cell, or leave :intermediate out of armington_scope")
+            refuse("esub_imp nests a sector's intermediates over origins, which armington = \
+                :region already counts in its composites; use armington = :cell, or leave \
+                :intermediate out of armington_scope")
     end
     miv = mi_sectors(d, opts)
     cellprod = cfg.cellprod
+    shifters = opts.share_shifters
     cellix = Dict{Tuple{Int,Int},Int}()
-    if cellprod
+    if cellprod || shifters
         for j in 1:n, i in 1:n
             d.Z0[i, j] > 0 && (cellix[(i, j)] = length(cellix) + 1)
         end
     end
+    shw = shifters ? share_groups(d, opts, cellix, miv) : nothing
     region_arm = opts.armington == :region
     two_level = opts.armington_nesting == :two_level
     in_scope(c) = opts.armington != :none && c in scope
     arm_in(c) = region_arm && in_scope(c)
     cell_in(c) = opts.armington == :cell && in_scope(c)
     int_arm, con_arm = arm_in(:intermediate), consumption_composites(opts)
-    return (; mrio, keep_external, miv, cellprod, cellix, region_arm, two_level, in_scope,
-              arm_in, cell_in, int_arm, con_arm)
+    dsh = opts.demand_shifters ? demand_groups(d, opts, cell_in(:consumption); cell_in) :
+          nothing
+    return (; mrio, keep_external, miv, cellprod, shifters, cellix, shw, dsh, region_arm,
+              two_level, in_scope, arm_in, cell_in, int_arm, con_arm)
 end
 
 "Carbon levy base, checked, and the import carbon content."
 function _spec_levy(bld)
     (; opts, d, int_arm, n, Rg, R, S, keep_external) = bld
     check_option(opts.carbon_levy, :carbon_levy)
+    check_option(opts.fuel_account, :fuel_account)
+    app = opts.fuel_account === :apportioned
+    app && opts.carbon_levy === :output && refuse("fuel_account = :apportioned puts the CO2 the \
+        table's fuel account misses on each sector's fuel purchases, which carbon_levy = :output \
+        does not price; set carbon_levy = :fuel")
+    app || isempty(opts.fuel_carbon) || refuse("fuel_carbon weighs the fuel goods of \
+        fuel_account = :apportioned, and :table keeps the table's account; set fuel_account = \
+        :apportioned, or drop fuel_carbon")
     opts.carbon_levy == :output || opts.carbon != :none ||
         refuse("carbon_levy selects the base of the pricing instruments, and carbon = :none \
             prices none; set carbon = :tax or :ets")
     opts.carbon_levy == :output || any(!iszero, d.qcarb) ||
-        !isempty(opts.carbon_import_content) ||
-        refuse("carbon_levy = :fuel prices the carbon in each fuel purchase, and this \
-            dataset carries no qcarb columns; use a fixture exported from a pkl with the \
-            fuel account, or supply carbon_import_content. The border duty stays on the \
-            output basis under either levy")
+        !isempty(opts.carbon_import_content) || app && !isempty(opts.fuel_carbon) ||
+        refuse("carbon_levy = :fuel prices the carbon in each fuel purchase, and this dataset \
+            carries no qcarb columns; use a fixture with the fuel account, or supply \
+            carbon_import_content")
     impc = import_carbon(d, opts)
+    qa = opts.carbon_levy == :fuel ? fuel_account(d, opts) : d.qcarb
     opts.carbon_levy == :fuel && int_arm &&
         refuse("carbon_levy = :fuel prices each buyer's own origin legs, which armington = \
             :region routes through one composite; set armington_scope without :intermediate")
     opts.carbon_levy == :fuel && (opts.production == :leontief ||
         (opts.production == :leontief_adapted &&
-         any(d.qcarb[i, j] > 0 && d.essential[i, j] for j in 1:n, i in 1:n))) &&
+         any(qa[i, j] > 0 && d.essential[i, j] for j in 1:n, i in 1:n))) &&
         @warn "carbon_levy = :fuel with production = $(opts.production) prices the fuel \
             of an essential leg with no substitution margin above it" maxlog = 1
-    if opts.carbon_levy == :fuel
+    if opts.carbon_levy == :fuel && app
+        f = fuel_shares(d, opts)
+        sh = map(x -> round(x; sigdigits = 2), (; f..., on = f.table + f.moved))
+        gas = sh.gases > 0 ? " and $(sh.gases) of the basket's other gases" : ""
+        @warn "fuel_account = :apportioned prices $(sh.on) of benchmark \
+            emissions on the fuel legs, $(sh.table) on the table's account and $(sh.moved) \
+            apportioned at each fuel good's content; on output stay $(sh.nofuel) in sectors that \
+            buy no fuel good$gas" maxlog = 1
+    elseif opts.carbon_levy == :fuel
         @warn "carbon_levy = :fuel prices \
             $(round((sum(d.qcarb) + sum(impc)) / max(sum(carbon_base(d, opts)), eps());
                     sigdigits = 2)) \
             of benchmark emissions on the fuel legs; the rest stays on output" maxlog = 1
-        dead = [Rg[r] for r in 1:R if all(iszero, d.qcarb[:, d.region_of .== r]) &&
+    end
+    if opts.carbon_levy == :fuel
+        dead = [Rg[r] for r in 1:R if all(iszero, qa[:, d.region_of .== r]) &&
                 all(iszero, impc[d.region_of .== r]) &&
                 any(d.co2[j] > 0 for j in 1:n if d.region_of[j] == r)]
+        thin = ["$r ($(round(c; sigdigits = 2)))" for (r, c) in d.loaded.fuel_thin if r in dead]
         isempty(dead) || @info "no fuel account for $(join(dead, ", ")); those regions stay \
-            on the output basis" maxlog = 1
+            on the output basis$(isempty(thin) ? "" : "; load_data's fuel_coverage dropped the \
+            account of $(join(thin, ", ")) as below its coverage threshold, and a lower one \
+            keeps it")" maxlog = 1
         # an import leg without a content leaves part of such a buyer's fuel unlevied
         mixed = [S[j] for j in 1:n if keep_external && d.imp0[j] > 0 && impc[j] == 0 &&
-                 any(d.qcarb[i, j] > 0 for i in 1:n)]
+                 any(qa[i, j] > 0 for i in 1:n)]
         isempty(mixed) || @warn "$(join(first(mixed, 3), ", ")) buy levied fuel and also \
             import the good from outside the system, which carries no content" maxlog = 1
     end
@@ -510,15 +563,8 @@ end
 
 "Origin nests of the public and household demands, checked."
 function _spec_public_scope(bld)
-    (; arm_in, in_scope, pub_regional, opts) = bld
+    (; arm_in, opts) = bld
     gov_arm, inv_arm, nvt_arm = arm_in(:government), arm_in(:investment), arm_in(:inventory)
-    pubcat = [c for c in (:government, :investment, :inventory)
-              if in_scope(c) && (c === :inventory || opts.armington != :cell)]
-    isempty(pubcat) || pub_regional ||
-        refuse("armington_scope $pubcat gives government, investment or inventory demand an \
-            origin nest keyed on the buying region, and public_agents = :national has one \
-            such agent for the world, with no region to key it on; set \
-            public_agents = :regional, or armington = :cell for government and investment")
     opts.armington != :none || all(iszero, values(opts.tariff)) ||
         refuse("a tariff is a duty on the origin inputs of an origin nest, and \
             armington = :none builds none to levy it on; set armington = :region or :cell")
@@ -532,11 +578,9 @@ function _check_origin_substitution(d, opts)
         opts.household === :propensity && opts.public_agents === :national &&
         (opts.production in (:ces, :leontief, :klems) ||
          (opts.production === :leontief_adapted && opts.esub_ne === :ces)) &&
-        refuse("armington = :none on a multi-origin table with production = \
-            :$(opts.production) substitutes no origins, and under household = :propensity \
-            with public_agents = :national no budget is nominal per region, so the \
-            equilibrium is not locally unique; set armington = :cell or :region, \
-            public_agents = :regional, national_allocation = :value, or household = :rule")
+        refuse("armington = :none with household = :propensity and public_agents = :national is \
+            not locally unique; set armington = :cell, public_agents = :regional, \
+            national_allocation = :value or household = :rule")
     return
 end
 
@@ -591,6 +635,24 @@ function _spec_external(bld)
     regional && R < 2 && !xres && refuse("a per-region foreign-savings lever needs >= 2 \
         regions, one to peg and one to float against as the residual; this dataset has $R")
     invm = opts.investment !== :budget
+    # the investor's share of each region's lever; a positive one needs a regional investor
+    lshare = lever_shares(d, opts)
+    inc = repr(opts.external.incidence)
+    any(>(0), lshare) && !regional && refuse("external incidence = $inc puts a share of the \
+        lever on investment, which needs a per-region lever; set \
+        $(invm ? "investment = :budget and " : "")external scope = :regional, or drop it")
+    any(>(0), lshare) && !pub_regional && refuse("external incidence = $inc puts each \
+        region's lever on its own investor, and public_agents = :national builds one for \
+        all; set public_agents = :regional")
+    any(>(0), lshare) && _stock_investment(opts) && refuse("external incidence = $inc adds \
+        the lever to investment, which return_investment = :$(opts.return_investment) sets \
+        from the stock, offsetting it; set incidence = :household or \
+        $(opts.capital_supply === :return ? "return_investment = :rule" :
+          "drop return_investment")")
+    check_option(opts.external.financing, :external_financing)
+    opts.external.financing === :equity && !any(>(0), lshare) && refuse("external financing = \
+        :equity sets who owns what the investor's part of the lever buys, and incidence = $inc \
+        gives the investor none; drop it")
     regional || invm || opts.external.residual == "" ||
         refuse("residual names the floating region of a per-region foreign-savings lever, \
             and this closure has none; set external scope = :regional")
@@ -654,8 +716,37 @@ function _spec_external(bld)
             $(join(pin, ", ")), which the labour closure pins already; give beta or \
             sigma a positive value there, or use numeraire = :cpi")
     end
+    # fixed wages and one rental leave two trading pegged regions' prices to unit costs alone
+    wfix(rr) = (i = ridx(rr); beh(rr) && all(iszero, betam[i, :]))
+    function trades(rr)
+        i = ridx(rr)
+        J = sectors_in(d, i)
+        O, X = setdiff(1:n, J), setdiff(1:R, i)
+        fin = sum(sum(abs, x[J, X]) + sum(abs, x[O, i]) for x in (d.cons0, d.gov_r, d.inv_r,
+                                                                    d.invnt_r))
+        return fin + sum(abs, d.Z0[J, O]) + sum(abs, d.Z0[O, J]) + sum(abs, d.exp0[J]) +
+               sum(abs, d.imp0[J]) + abs(d.m_c0[i]) + abs(d.m_g0[i]) + abs(d.m_i0[i]) +
+               abs(d.m_n0[i]) > 0
+    end
+    fw = regional && !ca_target && opts.capital_market === :national ?
+         [rr for rr in NRG if wfix(rr) && trades(rr)] : String[]
+    if length(fw) >= 2
+        ways = ["capital_market = :regional (or :sectoral, :cet)",
+                "a wage curve (a positive beta) in " *
+                (length(fw) == 2 ? "one of them" : "all of them but one")]
+        # one national lever, which a fixed real exchange rate prices on the external account
+        nat = fixed_rer ? "peg the index with one national lever" :
+              "fix foreign saving nationally"
+        (!fixed_rer || keep_external && external_live(d)) &&
+            push!(ways, "external scope = :auto to $nat")
+        refuse("with a fixed wage in $(join(fw, ", ")) and one national rental under \
+            capital_market = :national, those regions price their goods at unit cost wherever \
+            demand falls, " * "so the price-index pegs of their foreign-savings levers have \
+            nothing to steer and the split of foreign saving between them is undetermined; set " *
+            join(ways, ", ", ", or "))
+    end
     return (; res_r, fixed_rer, regional, NRG, scalar_fsav, abspeg, xabs, XRG, ca_target, invm,
-              invpeg, ancon)
+              invpeg, ancon, lshare)
 end
 
 "Capital-supply options, checked, and the held-return and stock-investment flags."

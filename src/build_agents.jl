@@ -3,49 +3,91 @@
 "Owner and consuming household demands."
 function _demand_households!(M, bld)
     (; R, Rg, Jr, opts, d, SK, payf, urfk, partf, NSK, S, kapf, sectk, PKE, trfx, chhq,
-       kown, ctxrecv, urfac, htix, gu, n, fsav, nfapaid, cbq, ftq) = bld
-    (RA, PFX, PLS, LSC, LSCS, PK, KSC, KSCJ, DINT, CBUD, FTX, PL, HH, PDH, CSHK, PC, NFAI) =
+       kown, ctxrecv, urfac, htix, gu, n, hhlev, nfapaid, cbq, ftq, dsh, frentx, hfree,
+       chhh, kcells, rsrc) = bld
+    # each resource sector's endowment, to the owner of its capital
+    PRES, RESV = rsrc === nothing ? (nothing, nothing) : (rsrc.PRES, rsrc.RESV)
+    ron = rsrc === nothing ? falses(n) : rsrc.on
+    (RA, PFX, PLS, LSC, LSCS, PK, KSC, KSCJ, DINT, CBUD, FTX, PL, HH, PDH, CSHK, PC, NFAI, SCL,
+     CSC, TST, SNQ, GMQ, AUT) =
         _objs(M, :RA, :PFX, :PLS, :LSC, :LSCS, :PK, :KSC, :KSCJ, :DINT, :CBUD, :FTX, :PL, :HH,
-                 :PDH, :CSHK, :PC, :NFAI)
+                 :PDH, :CSHK, :PC, :NFAI, :SCL, :CSC, :TST, :SNQ, :GMQ, :AUT)
     for r in 1:R
         rr = Rg[r]
         J = Jr[rr]
-        pfxq = d.borrow0_r[r] + DINT[rr] - cbq(rr) - trfx(rr) - ftq(rr) - chhq(rr) + kown(rr) -
-               ctxrecv(rr)
+        pfxq = _bs(d.borrow0_r[r], SCL, rr) + DINT[rr] - cbq(rr) - trfx(rr) - ftq(rr) -
+               chhq(rr) + kown(rr) - ctxrecv(rr)
         nfapaid && (pfxq = pfxq + NFAI[rr])
+        # the grandfathered permits' value, to the owner of the sector's capital
+        frentx === nothing || (pfxq = pfxq + frentx(rr))
+        # one good, so its quantity sets no price: a region saving nothing takes its value added
+        fxd = d.savinv0_r[r] > 0 ? d.savinv0_r[r] : sum(d.l0[J]) + sum(d.kd0[J])
+        fxd > 0 || refuse("$rr saves nothing and has no value added, so its owner household \
+            has no scale; give it factor income or a saving in the table")
         if opts.skills
             @demand(M, RA[rr], begin
-                @final_demand(PFX, max(d.savinv0_r[r], 1.0))
+                @final_demand(PFX, fxd)
                 [@endowment(PLS[rr, SK[k]],
                             payf[r] * sum(d.l0_skill[J, k]) * LSC[rr] * LSCS[rr, SK[k]] *
                             urfk(rr, k) * partf(rr, k)) for k in 1:NSK]...
-                [@endowment(PK[S[j]], kapf[r] * d.kd0[j] * KSC[rr] * KSCJ[S[j]])
+                [@endowment(PK[S[j]], kapf[r] * kcells[j] * KSC[rr] * KSCJ[S[j]])
                  for j in J if sectk && d.kd0[j] > 0]...
-                [@endowment(PKE[rr, 1], kapf[r] * sum(d.kd0[J]) * KSC[rr]) for _ in 1:1 if !sectk]...
+                [@endowment(PKE[rr, 1], kapf[r] * sum(kcells[J]) * KSC[rr])
+                 for _ in 1:1 if !sectk]...
+                [@endowment(PRES[S[j]], rsrc.q(j) * RESV[S[j]]) for j in J if ron[j]]...
                 @endowment(PFX, pfxq)
             end)
         else
             @demand(M, RA[rr], begin
-                @final_demand(PFX, max(d.savinv0_r[r], 1.0))
+                @final_demand(PFX, fxd)
                 @endowment(PL[rr], payf[r] * sum(d.l0[J]) * LSC[rr] * urfac(rr) * partf(rr))
-                [@endowment(PK[S[j]], kapf[r] * d.kd0[j] * KSC[rr] * KSCJ[S[j]])
+                [@endowment(PK[S[j]], kapf[r] * kcells[j] * KSC[rr] * KSCJ[S[j]])
                  for j in J if sectk && d.kd0[j] > 0]...
-                [@endowment(PKE[rr, 1], kapf[r] * sum(d.kd0[J]) * KSC[rr]) for _ in 1:1 if !sectk]...
+                [@endowment(PKE[rr, 1], kapf[r] * sum(kcells[J]) * KSC[rr])
+                 for _ in 1:1 if !sectk]...
+                [@endowment(PRES[S[j]], rsrc.q(j) * RESV[S[j]]) for j in J if ron[j]]...
                 @endowment(PFX, pfxq)
             end)
         end
-        if opts.les
+        # a household rebated the levy pays the grandfathered value out of it
+        hhq = hfree === nothing ? 1 * cbq(rr) + hhlev(r) : 1 * cbq(rr) + hhlev(r) - hfree(rr)
+        # the household levies a rebate returns as a lump sum
+        (hl = chhh(r)) === 0 || (hhq = hhq + hl)
+        # the affine propensity's autonomous quantities: its bundle over its fixed rate
+        cmt = _committed(opts)
+        aq = Dict{Int,Any}()
+        if cmt
+            ms = _perreg(opts.marginal_saving_rate, r)
+            w = _bundle_weights(d, opts, r)
+            foreach(i -> w[i] > 0 && (k = htix[(i, r)]; aq[i] = -M[:AQW][k] * AUT[rr] / ms), 1:n)
+        end
+        # one endowment per good: the committed quantity, the autonomous one beside it
+        gend(i) = (g = d.gamma0[i, r] > 0 ? _bs(-d.gamma0[i, r] * gu[r] * CSHK[rr], CSC, rr) : 0;
+                   haskey(aq, i) ? g + aq[i] : g)
+        # the marginal quantities: benchmark spending past the LES and autonomous commitments
+        snq(i) = (q = (d.cons0[i, r] - d.gamma0[i, r]) * gu[r]; cmt ? q - M[:AQB][htix[(i, r)]] : q)
+        if opts.les && dsh !== nothing
+            # every cell carries both legs, so a path can give any good a committed quantity
+            ks = [htix[(i, r)] for i in 1:n if d.cons0[i, r] > 0]
+            aqk = Dict(htix[(i, r)] => q for (i, q) in aq)
             @demand(M, HH[rr], begin
-                [@final_demand(PDH[htix[(i, r)]], (d.cons0[i, r] - d.gamma0[i, r]) * gu[r])
+                [@final_demand(PDH[k], SNQ[k] * TST[k] * gu[r]) for k in ks]...
+                [@endowment(PDH[k], _bs(-GMQ[k] * gu[r] * CSHK[rr], CSC, rr) + get(aqk, k, 0))
+                 for k in ks]...
+                @endowment(PFX, hhq)
+            end)
+        elseif opts.les
+            @demand(M, HH[rr], begin
+                [@final_demand(PDH[htix[(i, r)]], snq(i))
                  for i in 1:n if d.cons0[i, r] - d.gamma0[i, r] > 0]...
-                [@endowment(PDH[htix[(i, r)]], -d.gamma0[i, r] * gu[r] * CSHK[rr])
-                 for i in 1:n if d.gamma0[i, r] > 0]...
-                @endowment(PFX, 1 * cbq(rr) + fsav(r))
+                [@endowment(PDH[htix[(i, r)]], gend(i))
+                 for i in 1:n if d.gamma0[i, r] > 0 || haskey(aq, i)]...
+                @endowment(PFX, hhq)
             end)
         else
             @demand(M, HH[rr], begin
                 @final_demand(PC[rr], d.c0_r[r])
-                @endowment(PFX, 1 * cbq(rr) + fsav(r))
+                @endowment(PFX, hhq)
             end)
         end
     end
@@ -53,51 +95,63 @@ end
 
 "Government, investor and inventory demands."
 function _demand_public!(M, bld)
-    (; pub_regional, R, Rg, pb, trfx, chhrec, opts, ctx, ctxall, PDV, d, n, nb, chhq, S,
-       gov0, inv0, invnt0, ibq, gdq, nbq, ftq) = bld
-    (GOVT, PG, PFX, GDEF, DINT, FTX, INVEST, PINV, IBUD, STOCK, PNV, NBUD, PD) =
+    @boxed (; pub_regional, R, Rg, pb, trfx, chhrec, opts, ctx, ctxall, PDV, d, n, nb, chhq, S,
+              gov0, inv0, invnt0, ibq, gdq, nbq, ftq, lshare, invlev, gfree) = bld
+    @boxed (GOVT, PG, PFX, GDEF, DINT, FTX, INVEST, PINV, IBUD, STOCK, PNV, NBUD, PD, SCL, SCLN) =
         _objs(M, :GOVT, :PG, :PFX, :GDEF, :DINT, :FTX, :INVEST, :PINV, :IBUD, :STOCK, :PNV, :NBUD,
-                 :PD)
+                 :PD, :SCL, :SCLN)
     if pub_regional
         for r in 1:R
             # budgets buy positive cells only, so a destocked cell comes back as an endowment
+            gq = 1 * gdq(Rg[r]) - DINT[Rg[r]] + trfx(Rg[r]) + chhrec(r) +
+                 (opts.tax_incidence == :source_region ? ftq(Rg[r]) + ctx(Rg[r]) :
+                  (sum(ftq(x) for x in Rg) + ctxall()) * (pb.g[r] / sum(pb.g)))
+            # the levy's recipient pays the grandfathered permits' value
+            gfree === nothing || (gq = gq - gfree(r))
             @demand(M, GOVT[Rg[r]], begin
                 @final_demand(PG[Rg[r]], pb.g[r])
-                @endowment(PFX, 1 * gdq(Rg[r]) - DINT[Rg[r]] + trfx(Rg[r]) + chhrec(r) +
-                                (opts.tax_incidence == :source_region ?
-                                 ftq(Rg[r]) + ctx(Rg[r]) :
-                                 (sum(ftq(x) for x in Rg) + ctxall()) * (pb.g[r] / sum(pb.g))))
-                [@endowment(PDV[i, r], -d.gov_r[i, r]) for i in 1:n if d.gov_r[i, r] < 0]...
+                @endowment(PFX, gq)
+                [@endowment(PDV[i, r], _bs(-d.gov_r[i, r], SCL, Rg[r]))
+                 for i in 1:n if d.gov_r[i, r] < 0]...
             end)
             @demand(M, INVEST[Rg[r]], begin
                 @final_demand(PINV[Rg[r]], pb.i[r])
-                @endowment(PFX, ibq(Rg[r]))
-                [@endowment(PDV[i, r], -d.inv_r[i, r]) for i in 1:n if d.inv_r[i, r] < 0]...
+                @endowment(PFX, iszero(lshare[r]) ? ibq(Rg[r]) : ibq(Rg[r]) + invlev(r))
+                [@endowment(PDV[i, r], _bs(-d.inv_r[i, r], SCL, Rg[r]))
+                 for i in 1:n if d.inv_r[i, r] < 0]...
             end)
             pb.n[r] > 0 || continue
             @demand(M, STOCK[Rg[r]], begin
                 @final_demand(PNV[Rg[r]], pb.n[r])
                 @endowment(PFX, 1 * nbq(Rg[r]))
-                [@endowment(PDV[i, r], -d.invnt_r[i, r]) for i in 1:n if d.invnt_r[i, r] < 0]...
+                [@endowment(PDV[i, r], _bs(-d.invnt_r[i, r], SCL, Rg[r]))
+                 for i in 1:n if d.invnt_r[i, r] < 0]...
             end)
         end
     else
+        # a national import leg netting below zero is sold abroad, a release in foreign exchange
+        gnat = 1 * gdq("") - sum(DINT[rr] for rr in Rg) + sum(trfx(rr) for rr in Rg) +
+               sum(ftq(rr) for rr in Rg) +
+               (opts.carbon_revenue == :household ? 0 : sum(chhq(rr) for rr in Rg)) + ctxall()
         @demand(M, GOVT, begin
             @final_demand(PG, nb.g)
-            @endowment(PFX, 1 * gdq("") - sum(DINT[rr] for rr in Rg) + sum(trfx(rr) for rr in Rg) +
-                            sum(ftq(rr) for rr in Rg) + sum(chhq(rr) for rr in Rg) + ctxall())
-            [@endowment(PD[S[i]], -gov0[i]) for i in 1:n if gov0[i] < 0]...
+            @endowment(PFX, gfree === nothing ? gnat : gnat - gfree(1))
+            [@endowment(PD[S[i]], _bs(-gov0[i], SCLN)) for i in 1:n if gov0[i] < 0]...
+            [@endowment(PFX, _bs(x, SCLN)) for x in (national_import_release(d.m_g0),) if x > 0]...
         end)
         @demand(M, INVEST, begin
             @final_demand(PINV, nb.i)
             @endowment(PFX, ibq(""))
-            [@endowment(PD[S[i]], -inv0[i]) for i in 1:n if inv0[i] < 0]...
+            [@endowment(PD[S[i]], _bs(-inv0[i], SCLN)) for i in 1:n if inv0[i] < 0]...
+            [@endowment(PFX, _bs(x, SCLN)) for x in (national_import_release(d.m_i0),) if x > 0]...
         end)
         if nb.n > 0
             @demand(M, STOCK, begin
                 @final_demand(PNV, nb.n)
                 @endowment(PFX, 1 * nbq(""))
-                [@endowment(PD[S[i]], -invnt0[i]) for i in 1:n if invnt0[i] < 0]...
+                [@endowment(PD[S[i]], _bs(-invnt0[i], SCLN)) for i in 1:n if invnt0[i] < 0]...
+                [@endowment(PFX, _bs(x, SCLN))
+                 for x in (national_import_release(d.m_n0),) if x > 0]...
             end)
         end
     end
@@ -107,10 +161,10 @@ end
 function _demand_row!(M, bld)
     (; keep_external, xagents, XRG, n, d, rg, scalar_fsav, regional, xabs, opts, NRG,
        S, xnest, XR, fxbig, nfapaid, Rg) = bld
-    (FSAV, ROW, PD, XDS, PXR, PFX, ESUB_XW, ESUB_X, NFAI) =
-        _objs(M, :FSAV, :ROW, :PD, :XDS, :PXR, :PFX, :ESUB_XW, :ESUB_X, :NFAI)
+    (FSAV, ROW, PD, XDS, PXR, PFX, ESUB_XW, ESUB_X, NFAI, SCLX) =
+        _objs(M, :FSAV, :ROW, :PD, :XDS, :PXR, :PFX, :ESUB_XW, :ESUB_X, :NFAI, :SCLX)
     if keep_external && xagents
-        # each agent holds its region's exports, the same tenfold buffer, and its lever share
+        # each agent holds its region's exports, the same forex buffer, and its lever share
         for rr in XRG
             JX = [i for i in 1:n if d.exp0[i] > 0 && rg(i) == rr]
             xr = sum(d.exp0[i] for i in 1:n if rg(i) == rr)
@@ -123,14 +177,13 @@ function _demand_row!(M, bld)
             @demand(M, ROW[rr], begin
                 [@final_demand(PD[S[i]], d.exp0[i] * XDS[rr]) for i in JX if !xnest]...
                 [@final_demand(PXR[rr], sum(d.exp0[JX]) * XDS[rr]) for _ in 1:1 if xnest]...
-                @final_demand(PFX, 10 * xr)
-                @endowment(PFX, 11 * xr + lev)
+                @final_demand(PFX, FX_ENDOWMENT * xr)
+                @endowment(PFX, _bs((1 + FX_ENDOWMENT) * xr, SCLX) + lev)
             end, elasticity = ESUB_XW[rr])
         end
     elseif keep_external
-        rowq = scalar_fsav ? d.xtot + fxbig + FSAV :
-               regional && xabs ? d.xtot + fxbig - sum(FSAV[x] for x in NRG) :
-               d.xtot + fxbig
+        rq = _bs(d.xtot + fxbig, SCLX)
+        rowq = scalar_fsav ? rq + FSAV : regional && xabs ? rq - sum(FSAV[x] for x in NRG) : rq
         nfapaid && (rowq = rowq - sum(NFAI[x] for x in Rg))
         @demand(M, ROW, begin
             [@final_demand(PD[S[i]], d.exp0[i] * XDS[rg(i)])
@@ -146,14 +199,20 @@ end
 "Wage-curve, participation and passive-supply constraints."
 function _constrain_wages!(M, bld)
     (; by_skill, BRG, NSK, taxwedge, SK, wdef, U0, ridx, opts, d, Jr, u0, part, partk, partm,
-       wpeg, PRG, pasel, fis_itr, itr) = bld
-    (URS, PLS, TAXW, WINT, SIGMA, BETA, PL, UR, PART, ELS, TYR) =
-        _objs(M, :URS, :PLS, :TAXW, :WINT, :SIGMA, :BETA, :PL, :UR, :PART, :ELS, :TYR)
+       wpeg, PRG, pasel, fis_itr, itr, betam) = bld
+    (URS, PLS, TAXW, WINT, SIGMA, BETA, PL, UR, PART, ELS, TYR, SCLA) =
+        _objs(M, :URS, :PLS, :TAXW, :WINT, :SIGMA, :BETA, :PL, :UR, :PART, :ELS, :TYR, :SCLA)
+    # the real wage per efficiency unit
+    wdfa(r) = _bs(wdef(r), SCLA, r)
     # the in-solve instrument moves the net wage beyond the rate TAXW carries
     taxw(r) = fis_itr ? TAXW[r] * (1 - TYR[r] - itr(r)) / (1 - TYR[r]) : TAXW[r]
     if by_skill
         for r in BRG, k in 1:NSK
-            if taxwedge
+            if isinf(betam[ridx(r), k])
+                # beta = Inf: the rate holds at ur0 and the wage clears the market
+                @aux_constraint(M, URS[r, SK[k]],
+                    MPSGE.get_variable(URS[r, SK[k]]) - U0[ridx(r), k])
+            elseif taxwedge
                 @aux_constraint(M, URS[r, SK[k]],
                     PLS[r, SK[k]] * taxw(r) - WINT[r, SK[k]] * wdef(r)^SIGMA[r, SK[k]] *
                         (MPSGE.get_variable(URS[r, SK[k]]) / U0[ridx(r), k])^(-BETA[r, SK[k]]))
@@ -168,7 +227,9 @@ function _constrain_wages!(M, bld)
             wagevar = opts.skills ?
                 sum(PLS[r, k] * sum(d.l0_skill[Jr[r], findfirst(==(k), SK)]) for k in SK) /
                 sum(d.l0[Jr[r]]) : PL[r]
-            if taxwedge
+            if isinf(betam[ridx(r), 1])
+                @aux_constraint(M, UR[r], MPSGE.get_variable(UR[r]) - u0(r))
+            elseif taxwedge
                 @aux_constraint(M, UR[r],
                     wagevar * taxw(r) - WINT[r] * wdef(r)^SIGMA[r] *
                               (MPSGE.get_variable(UR[r]) / u0(r))^(-BETA[r]))
@@ -183,13 +244,13 @@ function _constrain_wages!(M, bld)
         for r in BRG, k in 1:NSK
             @aux_constraint(M, PART[r, SK[k]],
                 MPSGE.get_variable(PART[r, SK[k]]) -
-                (PLS[r, SK[k]] / wdef(r))^partm[ridx(r), k])
+                (PLS[r, SK[k]] / wdfa(r))^partm[ridx(r), k])
         end
     elseif part
         for r in BRG
             @aux_constraint(M, PART[r],
                 MPSGE.get_variable(PART[r]) -
-                (wpeg(r) / wdef(r))^_perreg(opts.part_elasticity, ridx(r)))
+                (wpeg(r) / wdfa(r))^_perreg(opts.part_elasticity, ridx(r)))
         end
     end
     # elastic passive supply: the scale holds the benchmark real wage PL = wdef
@@ -197,10 +258,10 @@ function _constrain_wages!(M, bld)
         for r in PRG
             if opts.skills
                 for k in SK
-                    @aux_constraint(M, ELS[r, k], PLS[r, k] - wdef(r))
+                    @aux_constraint(M, ELS[r, k], PLS[r, k] - wdfa(r))
                 end
             else
-                @aux_constraint(M, ELS[r], PL[r] - wdef(r))
+                @aux_constraint(M, ELS[r], PL[r] - wdfa(r))
             end
         end
     end
@@ -208,12 +269,12 @@ end
 
 "Foreign-savings constraints: the price peg or the net-lending target."
 function _constrain_fsav!(M, bld)
-    (; Rg, Jr, cet, S, d, pdv, R, dest, cetix, opts, SK, payf, urfkv, NSK, partv, kinc,
-       ownsplit, CAPS, IVRG, trfv, chhq, ctxrecvv, scalar_fsav, n, regional, ca_target,
-       wpeg, cpi, NRG, keep_external, abspeg, res_r, nfapaid, ibq, cbq, gdq, nbq, ftq, catq,
-       partk) = bld
-    (PD, Y, PDR, PLS, LSCS, PL, LSC, KOWN, RATION, CBUD, GDEF, DINT, IBUD, NBUD, FTX, FSAV,
-     CATGT, PFX, NFAI) =
+    @boxed (; Rg, Jr, cet, S, d, pdv, R, dest, cetix, opts, SK, payf, urfkv, NSK, partv, kinc,
+              ownsplit, CAPS, IVRG, trfv, chhq, ctxrecvv, scalar_fsav, n, regional, ca_target, wpeg,
+              cpi, NRG, keep_external, abspeg, res_r, nfapaid, ibq, cbq, gdq, nbq, ftq, catq, partk,
+              kincf) = bld
+    @boxed (PD, Y, PDR, PLS, LSCS, PL, LSC, KOWN, RATION, CBUD, GDEF, DINT, IBUD, NBUD, FTX,
+            FSAV, CATGT, PFX, NFAI) =
         _objs(M, :PD, :Y, :PDR, :PLS, :LSCS, :PL, :LSC, :KOWN, :RATION, :CBUD, :GDEF, :DINT,
                  :IBUD, :NBUD, :FTX, :FSAV, :CATGT, :PFX, :NFAI)
     # a region's factor income and rents, the receipts side of its net lending
@@ -232,7 +293,7 @@ function _constrain_fsav!(M, bld)
                 sum(PLS[rr, SK[k]] * (payf[r] * sum(d.l0_skill[J, k])) *
                     LSCS[rr, SK[k]] * urfkv(rr, k) for k in 1:NSK) :
                 PL[rr] * (payf[r] * sum(d.l0[J])) * urfkv(rr, 1)) * LSC[rr] * partv(rr)) +
-              kinc(rr) + (ownsplit ? MPSGE.get_variable(KOWN[rr]) : 0) +
+              kincf(rr) + (ownsplit ? MPSGE.get_variable(KOWN[rr]) : 0) +
               sum(MPSGE.get_variable(RATION[S[j]]) * outval(j) * Y[S[j]]
                   for j in J if S[j] in CAPS; init = 0)
         return !nfapaid ? inc : hom ? inc + PFX * NFAI[rr] : inc + NFAI[rr]
@@ -268,7 +329,8 @@ end
 
 "Capital-ownership transfer and corporate-tax constraints."
 function _constrain_ownership!(M, bld)
-    (; ownsplit, Rg, kinc, R, CTG, resid, corp, ridx) = bld
+    (; ownsplit, Rg, R, CTG, resid, corp, ridx) = bld
+    kinc = bld.kincf                 # with the grandfathered permits' value where given
     (KOWN, OWN, CTX) = _objs(M, :KOWN, :OWN, :CTX)
     if ownsplit
         for rr in Rg
@@ -288,8 +350,8 @@ end
 function _constrain_capital!(M, bld)
     (; kret, kss, opts, d, R, Rg, pub_regional, nb) = bld
     kret || kss || return
-    (KSC, RET, PK, PINV, IA, ISS, IRE, IXL, IAD) =
-        _objs(M, :KSC, :RET, :PK, :PINV, :IA, :ISS, :IRE, :IXL, :IAD)
+    (KSC, RET, PK, PINV, IA, ISS, IRE, IXL, IAD, SCL, SCLN) =
+        _objs(M, :KSC, :RET, :PK, :PINV, :IA, :ISS, :IRE, :IXL, :IAD, :SCL, :SCLN)
     pb = public_budgets(d, opts)
     pinv(rr) = pub_regional ? PINV[rr] : PINV
     k(rr) = MPSGE.get_variable(KSC[rr])
@@ -316,17 +378,18 @@ function _constrain_capital!(M, bld)
             rr = Rg[r]
             @aux_constraint(M, ISS[rr],
                 IA[rr] - (net[r] * KSC[rr] * ((1 - IAD[rr]) * IXL[rr] +
-                          IAD[rr] * (PK[rr] / PINV[rr])^IRE[rr]) + pb.di[r]) / pb.i[r])
+                          IAD[rr] * (PK[rr] / PINV[rr])^IRE[rr]) + _bs(pb.di[r], SCL, rr)) /
+                     pb.i[r])
         end
     elseif pub_regional
         for r in 1:R
             @aux_constraint(M, ISS[Rg[r]],
-                IA[Rg[r]] - (net[r] * k(Rg[r]) + pb.di[r]) / pb.i[r])
+                IA[Rg[r]] - (net[r] * k(Rg[r]) + _bs(pb.di[r], SCL, Rg[r])) / pb.i[r])
         end
     else
         om = net ./ sum(net)
         @aux_constraint(M, ISS,
-            IA - (nb.di + (nb.i - nb.di) * sum(om[r] * k(Rg[r]) for r in 1:R)) / nb.i)
+            IA - (_bs(nb.di, SCLN) + (nb.i - nb.di) * sum(om[r] * k(Rg[r]) for r in 1:R)) / nb.i)
     end
     return
 end
@@ -350,9 +413,14 @@ end
 
 "The auxiliary ETS permit price against its cap."
 function _constrain_ets!(M, bld)
-    (; etsaux, S, pdv, d, fuelled, n, ccarb, cet, R, dest, cetix, cbout, impc, etstot) = bld
-    (Y, PDR, ETSP, ETSCAP, MIA) = _objs(M, :Y, :PDR, :ETSP, :ETSCAP, :MIA)
-    if etsaux
+    @boxed (; etsaux, S, pdv, d, fuelled, n, ccarb, cet, R, dest, cetix, cbout, impc, etstot,
+              seg) = bld
+    @boxed (Y, PDR, ETSP, ETSCAP, MIA, EMFO, EMFC) =
+        _objs(M, :Y, :PDR, :ETSP, :ETSCAP, :MIA, :EMFO, :EMFC)
+    # the emission factors, read as variables in the row
+    efv(P, j) = P === nothing ? nothing : MPSGE.get_variable(P[S[j]])
+    # with households, the row reads their legs once the model is built
+    if etsaux && seg.K == 0 && !bld.opts.carbon_hh
         # inputs only: the sector's own-output netput would otherwise net off its purchase
         cdx(i, j) = sum(compensated_demand(N; depth = 0)
                         for N in MPSGE.netputs(Y[S[j]], pdv(i, d.region_of[j]))
@@ -364,11 +432,13 @@ function _constrain_ets!(M, bld)
                 for N in MPSGE.netputs(Y[S[j]], PDR[cetix[(j, r)]]) if N isa MPSGE.Output;
                 init = 0) * Y[S[j]] / d.x0[j]
         # normalised by benchmark emissions, so the row sits at the scale of every other
-        @aux_constraint(M, ETSP,
-            (MPSGE.get_variable(ETSCAP) -
-             sum(cbout[j] * xsup(j) for j in 1:n if cbout[j] > 0; init = 0.0) -
-             sum(ccarb[i, j] * cdx(i, j) for (i, j) in fcells; init = 0) -
-             sum(impc[j] * MIA[S[j]] for j in 1:n if impc[j] > 0; init = 0)) / etstot)
+        row = (MPSGE.get_variable(ETSCAP) -
+               sum(_bs(cbout[j] * xsup(j), efv(EMFO, j)) for j in 1:n if cbout[j] > 0;
+                   init = 0.0) -
+               sum(_bs(ccarb[i, j] * cdx(i, j), efv(EMFC, j)) for (i, j) in fcells; init = 0) -
+               sum(_bs(impc[j] * MIA[S[j]], efv(EMFC, j)) for j in 1:n if impc[j] > 0;
+                   init = 0)) / etstot
+        @aux_constraint(M, ETSP, _ets_scaled(bld.opts, row))
     end
 end
 
@@ -408,10 +478,10 @@ end
 
 "The solved deficit: the net nominal outlay at the lagged-priced rule, or real spending."
 function _constrain_deficit!(M, bld)
-    (; gsolve, realg, ancon, pub_regional, Rg, R, pb, nb, d, n, pdv, S, gov0) = bld
+    @boxed (; gsolve, realg, ancon, pub_regional, Rg, R, pb, nb, d, n, pdv, S, gov0) = bld
     gsolve || return
-    (GDEF, GRULE, GSC, GSPD, PG, GA, ANC, PD, GSTEER) =
-        _objs(M, :GDEF, :GRULE, :GSC, :GSPD, :PG, :GA, :ANC, :PD, :GSTEER)
+    @boxed (GDEF, GRULE, GSC, GSPD, PG, GA, ANC, PD, GSTEER, SCL, SCLN, PFX) =
+        _objs(M, :GDEF, :GRULE, :GSC, :GSPD, :PG, :GA, :ANC, :PD, :GSTEER, :SCL, :SCLN, :PFX)
     rule(x) = ancon ? ANC * x : x
     spent(e, rr) = GSPD === nothing ? e : e - (pub_regional ? GSPD[rr] : GSPD)
     if pub_regional && realg
@@ -423,15 +493,17 @@ function _constrain_deficit!(M, bld)
         for r in 1:R
             rr = Rg[r]
             @aux_constraint(M, GDEF[rr], spent(PG[rr] * GA[rr] * pb.g[r] -
-                sum(pdv(i, r) * -d.gov_r[i, r] for i in 1:n if d.gov_r[i, r] < 0; init = 0) -
+                sum(pdv(i, r) * _bs(-d.gov_r[i, r], SCL, rr) for i in 1:n if d.gov_r[i, r] < 0;
+                    init = 0) -
                 rule(GRULE[rr]) + GSTEER[rr], rr))
         end
     elseif realg
         @aux_constraint(M, GDEF, spent(PG * (GA - GSC) * nb.g, ""))
     else
-        @aux_constraint(M, GDEF, spent(PG * GA * nb.g -
-            sum(PD[S[i]] * -gov0[i] for i in 1:n if gov0[i] < 0; init = 0) - rule(GRULE) +
-            GSTEER, ""))
+        rel = sum(PD[S[i]] * _bs(-gov0[i], SCLN) for i in 1:n if gov0[i] < 0; init = 0)
+        x = national_import_release(d.m_g0)
+        x > 0 && (rel = rel + PFX * _bs(x, SCLN))
+        @aux_constraint(M, GDEF, spent(PG * GA * nb.g - rel - rule(GRULE) + GSTEER, ""))
     end
     return
 end

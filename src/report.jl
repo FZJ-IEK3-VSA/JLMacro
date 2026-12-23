@@ -5,9 +5,13 @@ using MPSGE, JuMP
 "Consumer price index p, matching _incomes' cpi(r)."
 cpi_index(mm, r) = (ri = findfirst(==(r), mm.d.regions);
     ms = cons_import_share(mm.d, mm.opts, ri);
-    dom = sum(mm.d.theta_r[i, ri] * value(_pdv(mm, i, ri))
+    dom = sum(_basket(mm, i, ri) * value(_pdv(mm, i, ri))
               for i in eachindex(mm.d.sectors) if mm.d.theta_r[i, ri] > 0);
     iszero(ms) ? dom : (1 - ms) * dom + ms * value(mm.m[:PFX]))
+
+"Cell (i, ri)'s basket weight."
+_basket(mm, i, ri) = mm.opts.les && mm.dsh !== nothing && haskey(mm.ht, (i, ri)) ?
+    value(mm.m[:CPW][mm.ht[(i, ri)]]) : mm.d.theta_r[i, ri]
 
 "Wage deflator, matching _incomes' wdef(r)."
 wage_deflator(mm, r) = mm.base_labour.deflator == :cpi ? cpi_index(mm, r) :
@@ -31,17 +35,28 @@ _behavioural(mm, r) = mm.opts.behavioural_regions === nothing ||
 _pk(mm, r) = mm.opts.capital_market == :national ? value(mm.m[:PK]) :
     mm.opts.capital_market == :sectoral ?
         (d = mm.d; J = sectors_in(d, findfirst(==(r), d.regions));
-         kj = [d.kd0[j] * value(mm.m[:KSCJ][d.sectors[j]]) for j in J];
-         sum(value(mm.m[:PK][d.sectors[j]]) * kj[k] for (k, j) in enumerate(J);
-             init = 0.0) / max(sum(kj), 1e-9)) :
+         kc = capital_cells(d, mm.opts);
+         kj = [kc[j] * value(mm.m[:KSCJ][d.sectors[j]]) for j in J];
+         _per_base(sum(value(mm.m[:PK][d.sectors[j]]) * kj[k] for (k, j) in enumerate(J);
+                       init = 0.0), sum(kj), () -> "the capital rental of $r")) :
     value(mm.m[:PK][r])
 
-"Nominal capital income of region r at the solved rentals and stocks, net of the capital tax."
+"Nominal capital income of region r, a resource's rent with it, net of the capital tax."
 _kinc(mm, r, kapf = 1.0) = (d = mm.d; J = sectors_in(d, findfirst(==(r), d.regions));
-    kapf * value(mm.m[:KSC][r]) * (mm.opts.capital_market == :sectoral ?
-        sum(value(mm.m[:PK][d.sectors[j]]) * d.kd0[j] *
+    kc = capital_cells(d, mm.opts);
+    _rent_add(mm, J, kapf, kapf * value(mm.m[:KSC][r]) * (mm.opts.capital_market == :sectoral ?
+        sum(value(mm.m[:PK][d.sectors[j]]) * kc[j] *
             value(mm.m[:KSCJ][d.sectors[j]]) for j in J; init = 0.0) :
-        _pk(mm, r) * sum(d.kd0[J])))
+        _pk(mm, r) * sum(kc[J]))))
+
+"Rental region r's owner earns on its national-market stock less what its sectors pay for it."
+function _kinc_inflow(mm, r, kapf)
+    d, M = mm.d, mm.m
+    J = sectors_in(d, findfirst(==(r), d.regions))
+    used = sum(cd_in(M[:Y][d.sectors[j]], M[:PK]) * value(M[:Y][d.sectors[j]]) for j in J;
+               init = 0.0)
+    return value(M[:PK]) * (kapf * value(M[:KSC][r]) * sum(capital_cells(d, mm.opts)[J]) - used)
+end
 
 "Solved participation factor, per tier under :by_skill, 1 under :fixed or for a passive region."
 _partfac(mm, r) = !_behavioural(mm, r) ? 1.0 :
@@ -101,7 +116,7 @@ function _labour_tiers(mm, r, base)
         unbilled = mm.opts.heads_basis === :demand
         return [sum(lb(j, k) > 0 ?
                     base[j, k] / lb(j, k) *
-                    _value(compensated_demand(mm.m[:Y][d.sectors[j]], lc(k); depth = 0)) *
+                    _value(_cdx(mm.m[:Y][d.sectors[j]], lc(k))) *
                     value(mm.m[:Y][d.sectors[j]]) : base[j, k] * sc[k]
                     for j in J if base[j, k] > 0 && (unbilled || lb(j, k) > 0); init = 0.0)
                 for k in eachindex(d.skills)]
@@ -146,27 +161,58 @@ function consumer_price(mm, r)
     d = mm.d
     ri = findfirst(==(r), d.regions)
     if mm.opts.les
-        return sum(d.theta_r[i, ri] * value(mm.m[:PDH][mm.ht[(i, ri)]])
+        return sum(_basket(mm, i, ri) * value(mm.m[:PDH][mm.ht[(i, ri)]])
                    for i in eachindex(d.sectors) if d.theta_r[i, ri] > 0)
     end
     return value(mm.m[:PC][r])
 end
 
-"Money-metric equivalent variation of household consumption, base-price money units."
+"Aggregate EV at base prices against benchmark spending; under LES, the period's committed bundle."
 function equivalent_variation(mm, r)
+    d = mm.d
+    mm.opts.les || return value(mm.m[:HH][r]) / value(mm.m[:PC][r]) -
+                          d.c0_r[findfirst(==(r), d.regions)]
+    k, sr, s0 = _les_ev_parts(mm, r)
+    return k + sr - s0
+end
+
+"LES ev's parts: the committed bundle's change at base prices, real supernumerary, its base."
+function _les_ev_parts(mm, r)
     d = mm.d
     ri = findfirst(==(r), d.regions)
     hh = value(mm.m[:HH][r])
-    mm.opts.les || return hh / value(mm.m[:PC][r]) - d.c0_r[ri]
     gu = gross_up(d)[ri]
     g0 = gu * sum(@view d.gamma0[:, ri])
     sup = [(i, gu * (d.cons0[i, ri] - d.gamma0[i, ri])) for i in eachindex(d.sectors)
            if d.cons0[i, ri] - d.gamma0[i, ri] > 0]
     s0 = max(sum(last, sup; init = 0.0), 1e-9)
-    lp = sum(q * log(value(mm.m[:PDH][mm.ht[(i, ri)]])) for (i, q) in sup;
-             init = 0.0) / s0
-    return (value(mm.m[:CSHK][r]) - 1) * g0 + hh / exp(lp) - s0
+    csc = get(MPSGE.object_dict(mm.m), :CSC, nothing)
+    ci = value(mm.m[:CSHK][r]) * (csc === nothing ? 1.0 : value(csc[r]))
+    cmt = _committed(mm.opts)
+    # the affine propensity's committed quantities join the bundle and leave the supernumerary
+    ct, cb = cmt ? _autonomous_parts(mm, r, ri) : (0.0, 0.0)
+    mm.dsh === nothing || return _ev_shifted(mm, ri, hh, gu, ci, g0, s0, ct, cb)
+    q = [(i, cmt ? x - value(mm.m[:AQB][mm.ht[(i, ri)]]) : x) for (i, x) in sup]
+    lp = sum(x * log(value(mm.m[:PDH][mm.ht[(i, ri)]])) for (i, x) in q if x > 0;
+             init = 0.0) / max(sum(last, q; init = 0.0), 1e-9)
+    return (ci - 1) * g0 + ct - cb, hh / exp(lp), s0 - cb
 end
+
+"LES ev's parts on period preferences."
+function _ev_shifted(mm, ri, hh, gu, ci, g0, s0, ct, cb)
+    M, ks = mm.m, [k for ((_, r), k) in _ht_pairs(mm) if r == ri]
+    q = [value(M[:SNQ][k]) * value(M[:TST][k]) for k in ks]
+    lp = sum(q[l] * log(value(M[:PDH][k])) for (l, k) in enumerate(ks) if q[l] > 0;
+             init = 0.0) / sum(q)
+    return gu * ci * sum(value(M[:GMQ][k]) for k in ks; init = 0.0) - g0 + ct - cb,
+           hh / exp(lp), s0 - cb
+end
+
+"Region ri's benchmark spending ev counts from: consumption, and saving under welfare = :saving."
+ev_base(mm, ri) = mm.d.c0_r[ri] + (mm.opts.welfare === :saving ? mm.hh.x[ri] : 0.0)
+
+"ev at the benchmark population: spending equivalent over the `n` heads demand carries, less base."
+ev_per_head(mm, ri, ev, n) = (ev + ev_base(mm, ri)) / n - ev_base(mm, ri)
 
 "Rest-of-world demand for each exported good, through the regional composite where nested."
 function row_exports(mm)
@@ -179,13 +225,23 @@ function row_exports(mm)
                 for i in eachindex(S) if d.exp0[i] > 0)
 end
 
+_expr_cache(jm, key) = get!(() -> IdDict{Any,Any}(), jm.ext, key)
+_netjm(N) = MPSGE.jump_model(MPSGE.model(MPSGE.commodity(N)))
+
+# depth 0 reads variables only: built once per model
+_cdx(N::MPSGE.Netput) =
+    get!(() -> compensated_demand(N; depth = 0), _expr_cache(_netjm(N), :_cd_netput), N)
+# MPSGE's sum on the netputs' kept expressions
+_cdx(a, c) = get!(() -> sum(_cdx.(MPSGE.netputs(a, c)); init = 0),
+                  _expr_cache(MPSGE.jump_model(MPSGE.model(a)), :_cd_pair), (a, c))
+_chain(N) = get!(() -> MPSGE.parent_name_chain(N), _expr_cache(_netjm(N), :_cd_chain), N)
+
 "Compensated input demand of `a` for `c` per unit of activity; the own-output leg is not one."
-cd_in(a, c) = sum(_value(compensated_demand(N; depth = 0))
-                  for N in MPSGE.netputs(a, c) if N isa MPSGE.Input; init = 0.0)
+cd_in(a, c) = sum(_value(_cdx(N)) for N in MPSGE.netputs(a, c) if N isa MPSGE.Input; init = 0.0)
 
 "Compensated output supply of `a` in `c` per unit of activity, sign flipped to positive."
-cd_out(a, c) = -sum(_value(compensated_demand(N; depth = 0))
-                    for N in MPSGE.netputs(a, c) if N isa MPSGE.Output; init = 0.0)
+cd_out(a, c) = -sum(_value(_cdx(N)) for N in MPSGE.netputs(a, c) if N isa MPSGE.Output;
+                    init = 0.0)
 
 "Variety price for buyers in region ri, or nothing where no destination cell exists."
 function _pdv(mm, i, ri)
@@ -195,13 +251,13 @@ function _pdv(mm, i, ri)
 end
 
 "Producer price of sector j: the revenue-weighted destination prices under :cet."
-pd_price(mm, j) = mm.cet === nothing ? value(mm.m[:PD][mm.d.sectors[j]]) :
-    sum(mm.cet.dest[j, r] * value(mm.m[:PDR][mm.cet.ix[(j, r)]])
+pd_price(mm, j) = mm.cet === nothing ? _val(mm.m[:PD][mm.d.sectors[j]]) :
+    sum(mm.cet.dest[j, r] * _val(mm.m[:PDR][mm.cet.ix[(j, r)]])
         for r in eachindex(mm.d.regions) if mm.cet.dest[j, r] > 0) / mm.d.x0[j]
 
 "Value of sector i's extra-system imports, through the import activity where it is nested."
 import_value(mm, miv, i) = (d = mm.d; s = d.sectors[i];
-    d.imp0[i] * value(mm.m[:PWM][s]) * value(mm.m[miv[i] ? :MIA : :Y][s]))
+    d.imp0[i] * _val(mm.m[:PWM][s]) * _val(mm.m[miv[i] ? :MIA : :Y][s]))
 
 "Employment in wage-bill units and the nominal wage bill at the solved equilibrium."
 function _wage_emp(mm, r)
@@ -224,10 +280,24 @@ function _release!(xr, mr, buy, i, ri, rb, dv)
     mr[ri] += dv - c; xr[rb] += dv - c
 end
 
+"National demand per good over its buyers: their benchmark cells on their own index."
+function national_key(fdm, relsc)
+    w = fdm .* reshape(relsc, 1, :)
+    return w, vec(sum(w, dims = 2))
+end
+
+"Buyers' shares of a national row: the key, or the cells where signs flip."
+function national_shares(fdm, relsc)
+    w, wn = national_key(fdm, relsc)
+    net = vec(sum(fdm, dims = 2))
+    return [wn[i] * net[i] > 0 ? w[i, r] / wn[i] : net[i] != 0 ? fdm[i, r] / net[i] : 0.0
+            for i in axes(fdm, 1), r in axes(fdm, 2)]
+end
+
 "Exports, imports and the consumption shares `cons[i, r]` at the solved equilibrium."
 function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
                      miv = nothing,
-                     destock_attribution = :auto)
+                     destock_attribution = :auto, relsc = ones(length(mm.d.regions)))
     d, M, opts = mm.d, mm.m, mm.opts
     S, Rg = d.sectors, d.regions
     n, R = length(S), length(Rg)
@@ -236,12 +306,13 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
     pub = cfg.pub
     nb = pub ? nothing : national_budgets(d)
     xr, mr, cons = zeros(R), zeros(R), zeros(R, R)
-    # a national activity buys the netted row, so :holder is the per-region convention alone
-    hold = destock_attribution === :holder && pub
+    # a regional agent releases its own supply unless :origin; a national one buys the netted row
+    hold = destock_attribution !== :origin && pub
     buy = hold ? zeros(n, R) : zeros(0, 0)   # cross-region purchases, the clamp's bound
     rel = Tuple{Int,Int,Float64}[]           # releases held back for it
     # depth = 0 reads the solved cost variable; rebuilding it is quadratic in the inputs
-    cd(a, c) = _value(compensated_demand(a, c; depth = 0))
+    f = _reader(MPSGE.jump_model(M))
+    cd(a, c) = _value(f, _cdx(a, c))
     cross!(i, rb, v) = (ri = d.region_of[i];
                         ri == rb || (xr[ri] += v; mr[rb] += v;
                                      hold && v > 0 && (buy[i, rb] += v)))
@@ -254,14 +325,14 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
         htp = opts.les ? _ht_pairs(mm) : nothing
         for id in eachindex(arm_r)
             rb = arm_r[id]
-            a = M[:AC][id]; lv = value(a)
+            a = M[:AC][id]; lv = _val(f, a)
             # consumption's share of the composite: CA's demand, or the HT demands under les
             cdem = !con_arm ? 0.0 : opts.les ?
-                sum(cd(M[:HT][k], M[:PCARM][id]) * value(M[:HT][k])
+                sum(cd(M[:HT][k], M[:PCARM][id]) * _val(f, M[:HT][k])
                     for ((ii, rr), k) in htp
                     if rr == rb && !isempty(MPSGE.netputs(M[:HT][k], M[:PCARM][id]));
                     init = 0.0) :
-                cd(M[:CA][Rg[rb]], M[:PCARM][id]) * value(M[:CA][Rg[rb]])
+                cd(M[:CA][Rg[rb]], M[:PCARM][id]) * _val(f, M[:CA][Rg[rb]])
             cw = con_arm ? cdem / (-cd(a, M[:PCARM][id]) * lv) : 0.0
             for i in 1:n
                 c = _pdv(mm, i, rb)
@@ -274,7 +345,7 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
     end
     if !int_arm
         for j in 1:n
-            rb = d.region_of[j]; lv = value(M[:Y][S[j]])
+            rb = d.region_of[j]; lv = _val(f, M[:Y][S[j]])
             for i in 1:n
                 (d.Z0[i, j] > 0 && d.region_of[i] != rb) || continue
                 cross!(i, rb, cd(M[:Y][S[j]], _pdv(mm, i, rb)) * lv)
@@ -284,7 +355,7 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
 
     if opts.les
         for ((i, rb), k) in _ht_pairs(mm)
-            a = M[:HT][k]; lv = value(a)
+            a = M[:HT][k]; lv = _val(f, a)
             keep_external && (mr[rb] += cd(a, M[:PFX]) * lv)
             con_arm && continue          # composite purchases are counted in the AC block
             q = cd(a, _pdv(mm, i, rb)) * lv
@@ -293,7 +364,7 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
         end
     else
         for rb in 1:R
-            a = M[:CA][Rg[rb]]; lv = value(a)
+            a = M[:CA][Rg[rb]]; lv = _val(f, a)
             keep_external && (mr[rb] += cd(a, M[:PFX]) * lv)
             con_arm && continue
             for i in 1:n
@@ -312,10 +383,10 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
         if pub
             for rb in 1:R
                 sym == :NVA && pb.n[rb] == 0 && continue
-                a = M[sym][Rg[rb]]; lv = value(a)
+                a = M[sym][Rg[rb]]; lv = _val(f, a)
                 for i in 1:n
                     if fdm[i, rb] < 0
-                        hold && push!(rel, (i, rb, -fdm[i, rb]))
+                        hold && push!(rel, (i, rb, -fdm[i, rb] * relsc[rb]))
                     elseif fdm[i, rb] > 0
                         cross!(i, rb, cd(a, _pdv(mm, i, rb)) * lv)
                     end
@@ -324,36 +395,45 @@ function trade_flows(mm::MacroModel, arm_r::Vector{Int}, pb; rowdem = nothing,
             end
         elseif national_blocks(opts, cat)
             sym == :NVA && nb.n == 0 && continue
-            q = leg_matrix(national_legs(mm, sym, fdm), n, R)
+            q = leg_matrix(national_legs(mm, sym, fdm), n, R, f)
+            w = national_shares(fdm, relsc)
+            pooled = national_composites(opts, cat)
             for i in 1:n
-                pos, net, tot = sum(max.(fdm[i, :], 0)), sum(fdm[i, :]), sum(q[i, :])
-                # as the signed split: nests scaled by the netted share, releases booked unless :origin
+                pos, net, tot = sum(max.(w[i, :], 0)), sum(w[i, :]), sum(q[i, :])
+                # as the signed split: nests scaled by netted share, releases booked unless :origin
                 sg = net > 0 && pos > net
                 for rb in 1:R
-                    q[i, rb] > 0 && cross!(i, rb, sg ? q[i, rb] * pos / net : q[i, rb])
+                    q[i, rb] > 0 && cross!(i, rb, sg ? q[i, rb] * pos / net - pooled * q[i, rb] :
+                                                       !pooled * q[i, rb])
                     sg && fdm[i, rb] < 0 && destock_attribution !== :origin &&
-                        cross!(i, rb, tot * fdm[i, rb] / net)
+                        cross!(i, rb, tot * w[i, rb] / net)
                 end
             end
             keep_external && (mr .+= opts.national_allocation === :value ?
                                      value.(national_fx(mm, sym)) : mx .* value(M[sym]))
         else
             sym == :NVA && nb.n == 0 && continue
-            net = vec(sum(fdm, dims = 2))
-            a = M[sym]; lv = value(a)
+            w = national_shares(fdm, relsc)
+            a = M[sym]; lv = _val(f, a)
             for i in 1:n
-                net[i] > 0 || continue
+                sum(view(fdm, i, :)) > 0 || continue
                 q = cd(a, M[:PD][S[i]]) * lv
                 for rb in 1:R
                     # the signed split nets the release inside its purchase; only :origin declines
                     if fdm[i, rb] < 0 && destock_attribution === :origin
                         continue
                     end
-                    cross!(i, rb, q * fdm[i, rb] / net[i])
+                    cross!(i, rb, q * w[i, rb])
                 end
             end
             # the activity buys its import content whether or not any netted row is positive
             keep_external && (mr .+= mx .* lv)
+        end
+        # a release, booked where the legs are negative
+        x = pub ? 0.0 : national_import_release(mx)
+        if keep_external && x > 0
+            neg, p = min.(mx, 0.0), _objs(M, :SCLN)[1]
+            mr .-= x * (p === nothing ? 1.0 : value(p)) .* neg ./ sum(neg)
         end
     end
 
@@ -382,44 +462,73 @@ end
 
 "Block or wrapper-nest purchase expressions `(i, r, q)` of national activity `sym` over `v`."
 function national_legs(mm, sym, v)
+    # fixed by the build and the cells, so built once
+    kept = get!(() -> Tuple{Symbol,Any,Any}[], MPSGE.jump_model(mm.m).ext, :_national_legs)
+    for (s, w, legs) in kept
+        s === sym && w === v && return legs
+    end
+    legs = _national_legs(mm, sym, v)
+    push!(kept, (sym, v, legs))
+    return legs
+end
+function _national_legs(mm, sym, v)
     d, M = mm.d, mm.m
     a = M[sym]
+    cat = sym === :GA ? :government : sym === :IA ? :investment : :inventory
+    national_composites(mm.opts, cat) && return _composite_legs(mm, a)
     q = national_cells(v)
     blk = mm.opts.national_allocation === :value
     under(N, i, r) = N isa MPSGE.Input &&
                      (blk ? blocknest(d.regions[r]) : natnest(d.base_of[i], d.regions[r])) in
-                     MPSGE.parent_name_chain(N)
-    return [(i, r, sum(compensated_demand(N; depth = 0)
+                     _chain(N)
+    return [(i, r, sum(_cdx(N)
                        for N in MPSGE.netputs(a, M[:PD][d.sectors[i]]) if under(N, i, r);
                        init = 0) * a)
             for r in axes(q, 2) for i in axes(q, 1) if q[i, r] > 0]
+end
+
+"Purchase expressions `(i, r, q)` of activity a by origin, through region r's composites."
+function _composite_legs(mm, a)
+    d, M = mm.d, mm.m
+    legs = Tuple{Int,Int,Any}[]
+    for id in eachindex(mm.arm_r)
+        c, ac, r = M[:PCARM][id], M[:AC][id], mm.arm_r[id]
+        ns = [N for N in MPSGE.netputs(a, c) if N isa MPSGE.Input]
+        isempty(ns) && continue
+        buy = sum(_cdx(N) for N in ns) * a / cd_out(ac, c)
+        for i in eachindex(d.sectors)
+            p = _pdv(mm, i, r)
+            ins = p === nothing ? [] : [N for N in MPSGE.netputs(ac, p) if N isa MPSGE.Input]
+            isempty(ins) || push!(legs, (i, r, buy * sum(_cdx(N) for N in ins)))
+        end
+    end
+    return legs
 end
 
 "Per buying region, the forex purchase expression of a national activity's `:value` blocks."
 function national_fx(mm, sym)
     M = mm.m
     a = M[sym]
-    return [sum(compensated_demand(N; depth = 0) for N in MPSGE.netputs(a, M[:PFX])
-                if N isa MPSGE.Input && blocknest(rb) in MPSGE.parent_name_chain(N);
+    return [sum(_cdx(N) for N in MPSGE.netputs(a, M[:PFX])
+                if N isa MPSGE.Input && blocknest(rb) in _chain(N);
                 init = 0) * a for rb in mm.d.regions]
 end
 
 "Solved `(origin, buying region)` purchases of the legs from `national_legs`."
-function leg_matrix(legs, n, R)
+function leg_matrix(legs, n, R, f = _resval)
     q = zeros(n, R)
     for (i, r, e) in legs
-        q[i, r] += _value(e)
+        q[i, r] += _value(f, e)
     end
     return q
 end
 
 "Compensated input or output quantity of `a` in `c` per unit, its expressions kept in `cache`."
-function _cdq(cache, a, c, inp::Bool)
+function _cdq(cache, a, c, inp::Bool, f = _resval)
     es = get!(cache, (a, c, inp)) do
-        [compensated_demand(N; depth = 0) for N in MPSGE.netputs(a, c)
-         if inp ? N isa MPSGE.Input : N isa MPSGE.Output]
+        [_cdx(N) for N in MPSGE.netputs(a, c) if inp ? N isa MPSGE.Input : N isa MPSGE.Output]
     end
-    q = sum(_value(e) for e in es; init = 0.0)
+    q = _sumval(f, es)
     return inp ? q : -q
 end
 
@@ -427,6 +536,7 @@ end
 function _origin_flows(mm, cache, links = Dict{Any,Vector{Int}}())
     d, M = mm.d, mm.m
     n, K = length(d.sectors), length(mm.arm_r)
+    f = _reader(MPSGE.jump_model(M))
     # what an activity buys is fixed by the build, so found once
     bought(a, rb) = get!(links, (a, rb)) do
         [i for i in 1:n if (c = _pdv(mm, i, rb); c !== nothing && !isempty(MPSGE.netputs(a, c)))]
@@ -434,22 +544,28 @@ function _origin_flows(mm, cache, links = Dict{Any,Vector{Int}}())
     comps(a, rb) = get!(links, (a, :composite, rb)) do
         [id for id in 1:K if mm.arm_r[id] == rb && !isempty(MPSGE.netputs(a, M[:PCARM][id]))]
     end
+    vlegs(a, rb) = get!(cache, (a, rb, :varieties)) do
+        Any[(i, _cdq_exprs(cache, a, _pdv(mm, i, rb))) for i in bought(a, rb)]
+    end
+    clegs(a, rb) = get!(cache, (a, rb, :composites)) do
+        Any[(id, _cdq_exprs(cache, a, M[:PCARM][id])) for id in comps(a, rb)]
+    end
     acsh = [Dict{Int,Float64}() for _ in 1:K]
     for id in 1:K
         a, rb = M[:AC][id], mm.arm_r[id]
         # per unit of composite output; the input-quantity sum matches it only at benchmark
-        oq = _cdq(cache, a, M[:PCARM][id], false)
-        for i in bought(a, rb)
-            acsh[id][i] = _cdq(cache, a, _pdv(mm, i, rb), true) / max(oq, 1e-300)
+        oq = _cdq(cache, a, M[:PCARM][id], false, f)
+        for (i, es) in vlegs(a, rb)
+            acsh[id][i] = _sumval(f, es) / max(oq, 1e-300)
         end
     end
     # composites are pass-throughs, so their throughput lands on the origin sectors
     function buys!(col, a, lv, rb)
-        for i in bought(a, rb)
-            col[i] += _cdq(cache, a, _pdv(mm, i, rb), true) * lv
+        for (i, es) in vlegs(a, rb)
+            col[i] += _sumval(f, es) * lv
         end
-        for id in comps(a, rb)
-            q = _cdq(cache, a, M[:PCARM][id], true) * lv
+        for (id, es) in clegs(a, rb)
+            q = _sumval(f, es) * lv
             for (i, s) in acsh[id]
                 col[i] += q * s
             end
@@ -457,6 +573,11 @@ function _origin_flows(mm, cache, links = Dict{Any,Vector{Int}}())
         return col
     end
     return buys!
+end
+
+"The input expressions `_cdq` sums for `a` in `c`."
+_cdq_exprs(cache, a, c) = get!(cache, (a, c, true)) do
+    [_cdx(N) for N in MPSGE.netputs(a, c) if N isa MPSGE.Input]
 end
 
 "Household fuel legs per region, `(kg per unit, purchase expression)` per activity and good."
@@ -476,8 +597,8 @@ function household_legs(mm::MacroModel)
         for i in I
             hc[i, r] > 0 && !((comp ? d.base_of[i] : i) in seen) || continue
             push!(seen, comp ? d.base_of[i] : i)
-            q = sum(compensated_demand(N; depth = 0)
-                    for N in MPSGE.netputs(a, good(i, r)) if N isa MPSGE.Input; init = 0) * a
+            q = sum(_cdx(N) for N in MPSGE.netputs(a, good(i, r)) if N isa MPSGE.Input;
+                    init = 0) * a
             push!(legs[r], (hc[i, r], q))
         end
     end
@@ -485,8 +606,11 @@ function household_legs(mm::MacroModel)
 end
 
 "Emissions embodied in each region's final demand, at the solved coefficients."
-function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
-                             fuelq = nothing, cache = Dict{Any,Vector{Any}}())
+emissions_footprint(mm::MacroModel; kw...) = _footprint(mm, nothing; kw...)
+
+function _footprint(mm, Zq; rowdem = nothing, ccarb = nothing, fuelq = nothing,
+                    cache = Dict{Any,Vector{Any}}(), relsc = ones(length(mm.d.regions)),
+                    natsc = 1.0)
     d, M, opts = mm.d, mm.m, mm.opts
     S, Rg = d.sectors, d.regions
     n, R = length(S), length(Rg)
@@ -498,31 +622,32 @@ function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
         [sout[j] * sum(cd_out(M[:Y][S[j]], M[:PDR][mm.cet.ix[(j, r)]])
                        for r in 1:R if mm.cet.dest[j, r] > 0) for j in 1:n]
     buys! = _origin_flows(mm, cache)
-    Z = zeros(n, n)
-    for j in 1:n
+    Z = Zq === nothing ? zeros(n, n) : Zq
+    Zq === nothing && for j in 1:n
         buys!(view(Z, :, j), M[:Y][S[j]], sout[j], d.region_of[j])
     end
     y = zeros(n, R)
     if opts.les
         for ((i, r), k) in _ht_pairs(mm)
-            buys!(view(y, :, r), M[:HT][k], value(M[:HT][k]), r)
+            buys!(view(y, :, r), M[:HT][k], _val(M[:HT][k]), r)
         end
     else
         for r in 1:R
-            buys!(view(y, :, r), M[:CA][Rg[r]], value(M[:CA][Rg[r]]), r)
+            buys!(view(y, :, r), M[:CA][Rg[r]], _val(M[:CA][Rg[r]]), r)
         end
     end
     pbr = public_budgets(d, opts)
     nvt = pub ? 0.0 : national_budgets(d).n
+    nkey = Dict{Symbol,Matrix{Float64}}()
     for (sym, fdm, bud, mx, cat) in ((:GA, d.gov_r, pbr.g, pbr.mg, :government),
                                      (:IA, d.inv_r, pbr.i, pbr.mi, :investment),
                                      (:NVA, d.invnt_r, pbr.n, pbr.mn, :inventory))
         if pub
             for r in 1:R
                 (sym != :NVA || bud[r] > 0) &&
-                    buys!(view(y, :, r), M[sym][Rg[r]], value(M[sym][Rg[r]]), r)
+                    buys!(view(y, :, r), M[sym][Rg[r]], _val(M[sym][Rg[r]]), r)
                 for i in 1:n
-                    fdm[i, r] < 0 && (y[i, r] += fdm[i, r])
+                    fdm[i, r] < 0 && (y[i, r] += fdm[i, r] * relsc[r])
                 end
             end
         else
@@ -531,7 +656,7 @@ function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
             nested && (y .+= leg_matrix(national_legs(mm, sym, fdm), n, R))
             if !nested && (sym != :NVA || nvt > 0)
                 a = M[sym]
-                lv = value(a)
+                lv = _val(a)
                 for i in 1:n
                     isempty(MPSGE.netputs(a, M[:PD][S[i]])) && continue
                     qcol[i] += cd_in(a, M[:PD][S[i]]) * lv
@@ -539,13 +664,11 @@ function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
             end
             net = vec(sum(fdm, dims = 2))
             for i in 1:n
-                net[i] < 0 && (qcol[i] += net[i])
+                net[i] < 0 && (qcol[i] += net[i] * natsc)
             end
-            # import content carries no domestic emissions, so it buys no weight
-            dom = bud .- mx
-            sh = sum(dom) > 0 ? dom ./ sum(dom) : bud ./ max(sum(bud), 1e-300)
+            nkey[sym] = national_shares(fdm, relsc)
             for i in 1:n, r in 1:R
-                y[i, r] += qcol[i] * sh[r]
+                y[i, r] += qcol[i] * nkey[sym][i, r]
             end
         end
     end
@@ -557,19 +680,22 @@ function emissions_footprint(mm::MacroModel; rowdem = nothing, ccarb = nothing,
         end
     end
     q = ccarb !== nothing ? ccarb :
-        opts.carbon_levy == :fuel ? fuel_content(d) : zeros(0, 0)
+        opts.carbon_levy == :fuel ? fuel_content(d, opts) : zeros(0, 0)
     # the caller's own pass over the levied legs is the same quantity, already read
-    impc = import_carbon(d, opts)
+    impc, qa = import_carbon(d, opts), fuel_account(d, opts)
+    # each emitter's CO2 factor in force; the caller's fuel quantity carries it already
+    efp = _ef_params(mm)
+    ef(i) = _ef(efp, :co2, i)
     fq(i) = fuelq !== nothing ? fuelq[i] :
-            sum(q[k, i] * Z[k, i] for k in 1:n if q[k, i] > 0; init = 0.0) +
-            (impc[i] > 0 ? impc[i] * value(M[:MIA][S[i]]) : 0.0)
+            (sum(q[k, i] * Z[k, i] for k in 1:n if q[k, i] > 0; init = 0.0) +
+             (impc[i] > 0 ? impc[i] * _val(M[:MIA][S[i]]) : 0.0)) * ef(i)
     # the output scale is the destination legs', so it matches the sectoral frame under :cet
     sc(i) = x[i] / d.x0[i]
-    fco2(i) = isempty(q) && fuelq === nothing ? d.co2[i] * sc(i) :
-        (d.co2[i] - sum(view(d.qcarb, :, i)) - impc[i]) * sc(i) + fq(i)
+    fco2(i) = isempty(q) && fuelq === nothing ? d.co2[i] * sc(i) * ef(i) :
+        (d.co2[i] - sum(view(qa, :, i)) - impc[i]) * sc(i) * ef(i) + fq(i)
     e = [x[i] > 1e-12 ? fco2(i) / x[i] : 0.0 for i in 1:n]
     A = Z ./ reshape(max.(x, 1e-300), 1, n)
     emb = (I - transpose(A)) \ e
     return (fr = [sum(emb[i] * y[i, r] for i in 1:n) for r in 1:R],
-            fext = sum(emb .* yx))
+            fext = sum(emb .* yx), nkey)
 end

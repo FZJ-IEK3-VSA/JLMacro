@@ -3,8 +3,8 @@
 "Tax rates, budgets, scales, ownership, import and wage-curve parameters."
 function _declare_budgets!(M, bld)
     (; S, Rg, fis_ls, fscope, bal, pub_regional, d, ownsplit, R, own, keep_external, miv,
-       cellprod, cellix, by_skill, BRG, SK, NSK, sigmam, ridx, betam, opts, taxwedge, prop,
-       ftxaux, gsolve, realg, pb, kret, kss) = bld
+       cellprod, shifters, cellix, by_skill, BRG, SK, NSK, sigmam, ridx, betam, opts, taxwedge,
+       prop, ftxaux, gsolve, realg, pb, kret, kss, dsh) = bld
     @parameters(M, begin
         ty[S], 0, (description = "Output tax rate")
         tc[Rg], 0, (description = "Consumption tax rate")
@@ -109,6 +109,33 @@ function _declare_budgets!(M, bld)
             PHIC[1:length(cellix)], 1, (description = "Per-cell input productivity")
         end)
     end
+    if shifters
+        @parameters(M, begin
+            SHW[1:length(cellix)], 1, (description = "Per-cell share multiplier")
+        end)
+    end
+    if dsh !== nothing
+        @parameters(M, begin
+            TST[1:length(dsh.cell)], 1, (description = "Household taste multiplier")
+        end)
+        dsh.les && @parameters(M, begin
+            SNQ[1:length(dsh.cell)], 0, (description = "Household marginal quantity")
+            GMQ[1:length(dsh.cell)], 0, (description = "Household committed quantity")
+            CPW[1:length(dsh.cell)], 0, (description = "LES consumer price basket weight")
+        end)
+        isempty(dsh.final.investment.cell) || @parameters(M, begin
+            IWT[1:length(dsh.final.investment.cell)], 1, (description = "Investment mix multiplier")
+        end)
+        isempty(dsh.final.government.cell) || @parameters(M, begin
+            GWT[1:length(dsh.final.government.cell)], 1, (description = "Government mix multiplier")
+        end)
+        for (k, (i, r)) in enumerate(dsh.cell)
+            dsh.les || continue
+            set_value!(SNQ[k], max(d.cons0[i, r] - d.gamma0[i, r], 0.0))
+            set_value!(GMQ[k], d.gamma0[i, r])
+            set_value!(CPW[k], d.theta_r[i, r])
+        end
+    end
     if by_skill
         @parameters(M, begin
             BETA[BRG, SK], 0, (description = "Wage-curve elasticity")
@@ -117,7 +144,7 @@ function _declare_budgets!(M, bld)
         end)
         for r in BRG, k in 1:NSK
             set_value!(SIGMA[r, SK[k]], sigmam[ridx(r), k])
-            set_value!(BETA[r, SK[k]], betam[ridx(r), k])
+            set_value!(BETA[r, SK[k]], _finite_beta(betam[ridx(r), k]))
         end
     else
         @parameters(M, begin
@@ -126,7 +153,7 @@ function _declare_budgets!(M, bld)
             WINT[BRG], 1, (description = "Wage-setting intercept")
         end)
         for r in BRG
-            set_value!(BETA[r], betam[ridx(r), 1])
+            set_value!(BETA[r], _finite_beta(betam[ridx(r), 1]))
             set_value!(SIGMA[r], sigmam[ridx(r), 1])
         end
     end
@@ -141,13 +168,23 @@ function _declare_budgets!(M, bld)
             TAXW[BRG], 1, (description = "Net-of-income-tax factor on the bargained wage")
         end)
     end
+    if opts.baseline_scale
+        @parameters(M, begin
+            SCL[Rg], 1, (description = "Baseline scale index")
+            SCLA[Rg], 1, (description = "Baseline income per head")
+            CSC[Rg], 1, (description = "Committed-quantity index")
+            SCLN, 1, (description = "National baseline scale index")
+            SCLX, 1, (description = "External baseline scale index")
+        end)
+    end
 end
 
 "Elasticities, caps, carbon, payroll and capital wedges, and the benchmark values."
 function _declare_rates!(M, bld)
-    (; S, Rg, xagents, opts, BG, CAPS, d, etsaux, pb, payactive, R, ptx0, kapactive,
-       fis_kap, ktx0, fscope, ridx, n, ftx0, pub_regional, prop, ftxaux, gsolve, miv) = bld
-    (ty, tc, tg, ti, CBUD, FTX, GDEF, IBUD) =
+    @boxed (; S, Rg, xagents, opts, BG, CAPS, d, etsaux, pb, payactive, R, ptx0, kapactive, fis_kap,
+              ktx0, fscope, ridx, n, ftx0, pub_regional, prop, ftxaux, gsolve, miv, seg,
+              permw) = bld
+    @boxed (ty, tc, tg, ti, CBUD, FTX, GDEF, IBUD) =
         _objs(M, :ty, :tc, :tg, :ti, :CBUD, :FTX, :GDEF, :IBUD)
     @parameters(M, begin
         ESUB_CES[S], ESUB_CES_DEFAULT, (description = "CES intermediate elasticity")
@@ -163,7 +200,8 @@ function _declare_rates!(M, bld)
         ESUB_C[Rg], ESUB_C_DEFAULT, (description = "Consumption elasticity")
         ESUB_X, xagents ? ESUB_X_DEFAULT : opts.esub_x, (description = "Export/trade elasticity")
         ESUB_ARM[BG, Rg], ESUB_ARM_DEFAULT, (description = "Armington origin elasticity")
-        ESUB_ARM_DM[BG, Rg], ESUB_ARM_DM_DEFAULT, (description = "Armington domestic-import elasticity")
+        ESUB_ARM_DM[BG, Rg], ESUB_ARM_DM_DEFAULT,
+            (description = "Armington domestic-import elasticity")
         ESUB_CET[BG, Rg], ESUB_CET_DEFAULT, (description = "CET destination elasticity")
         ESUB_XR[Rg], ESUB_X_DEFAULT, (description = "Within-region export elasticity")
         ESUB_XW[Rg], ESUB_X_DEFAULT, (description = "Per-agent export elasticity")
@@ -186,13 +224,30 @@ function _declare_rates!(M, bld)
             CFUEL[S], 0, (description = "Carbon price on fuel content, money per kg")
         end)
     end
+    if opts.emission_factors
+        @parameters(M, begin
+            EMFO[S], 1, (description = "Emission factor on the base levied on output")
+            EMFC[S], 1, (description = "Emission factor on CO2, the fuel and import carbon")
+            EMFB[S], 1, (description = "Emission factor on the priced basket")
+            EMFH[Rg], 1, (description = "Household direct emission factor")
+        end)
+    end
     cb0 = carbon_base(d, opts)
     cbout = carbon_out(d, opts)
     etsnrm = ets_norm(d, opts)
     etsnrm > 0 || !etsaux ||
         refuse("ets_clearing = :auxiliary needs a positive emissions base to price")
     etstot = max(sum(cb0), 1.0)
-    if etsaux
+    if etsaux && seg.K > 0
+        SEG = seg.names
+        @parameters(M, begin
+            ETSCAP[SEG], 10 * etstot, (description = "Emissions cap of each segment, kg")
+        end)
+        @auxiliaries(M, begin
+            ETSP[SEG], (description = "Segment permit price, per ets_norm", start = ETSP_START)
+        end)
+        foreach(k -> set_lower_bound(ETSP[k], 0.0), SEG)
+    elseif etsaux
         @parameters(M, begin
             ETSCAP, 10 * etstot, (description = "Emissions cap, kg")
         end)
@@ -201,8 +256,8 @@ function _declare_rates!(M, bld)
         end)
         set_lower_bound(ETSP, 0.0)
     end
-    # under :household revenue the levy is rebated to its payer, so nothing is built
-    hhlevy = opts.carbon_hh && opts.carbon_revenue == :government
+    # rebated to its payer on the consumption base the levy is a lump sum it gets back: unbuilt
+    hhlevy = household_levy(opts)
     hhfuel = hhlevy && opts.household_emissions === :fuel
     if hhfuel
         @parameters(M, begin
@@ -215,8 +270,13 @@ function _declare_rates!(M, bld)
     end
     chhq(rr) = hhlevy && !hhfuel ? 1 * CHH[rr] : 0
     # the receiving side routes by tax_incidence, like every other levy
-    chhrec(r) = !hhlevy ? 0 : opts.tax_incidence == :source_region ? chhq(Rg[r]) :
+    chhrec(r) = !hhlevy || opts.carbon_revenue == :household ? 0 :
+        permw !== nothing ? _chh_shared(chhq, permw, r, Rg, opts, pb) :
+        opts.tax_incidence == :source_region ? chhq(Rg[r]) :
         sum(chhq(rr) for rr in Rg) * (pb.g[r] / sum(pb.g))
+    # rebated, the households receive it: each its own, or the cap's shares of the covered
+    chhh(r) = !hhlevy || hhfuel || opts.carbon_revenue == :government ? 0 :
+        permw === nothing ? chhq(Rg[r]) : _chh_shared(chhq, permw, r, Rg, opts, pb; own = true)
     if payactive
         @parameters(M, begin
             PTX[Rg], 0, (description = "Payroll tax rate on the take-home wage")
@@ -268,14 +328,17 @@ function _declare_rates!(M, bld)
         end
     end
     apply_elasticities!(M, opts, d)
-    return (; cb0, cbout, etsnrm, etstot, chhq, chhrec, tkx, hhfuel)
+    eo = _ets_objs(M, seg, etsaux)
+    # named one by one: a splat would merge, compiled anew for each mix of their types
+    return (; cb0, cbout, etsnrm, etstot, chhq, chhrec, chhh, tkx, hhfuel, eo.etsx, eo.etsh,
+              eo.etsb, free = _free_objs(M, bld, cb0, etsnrm, eo.etsx))
 end
 
 "Production and public activities, output prices and the capital market."
 function _declare_activities!(M, bld)
-    (; S, pub_regional, Rg, cet, d, n, R, opts, cfg, Jr, cellprod, cellix, kapf, ridx, BG,
-       rg, augment) = bld
-    (PHIM, PHIC, KSC, ESUB_CET) = _objs(M, :PHIM, :PHIC, :KSC, :ESUB_CET)
+    (; S, pub_regional, Rg, cet, d, n, R, opts, cfg, Jr, cellprod, shifters, cellix, kapf, ridx,
+       BG, rg, augment) = bld
+    (PHIM, PHIC, SHW, KSC, ESUB_CET) = _objs(M, :PHIM, :PHIC, :SHW, :KSC, :ESUB_CET)
     @sectors(M, begin
         Y[S], (description = "Production")
     end)
@@ -351,13 +414,19 @@ function _declare_activities!(M, bld)
         end)
     end
     pk(r) = opts.capital_market == :national ? PK : PK[r]
-    zq(i, j) = cellprod ? d.Z0[i, j] / PHIM[S[j]] / PHIC[cellix[(i, j)]] :
-               d.Z0[i, j] / PHIM[S[j]]
+    zq0(i, j) = cellprod ? d.Z0[i, j] / PHIM[S[j]] / PHIC[cellix[(i, j)]] :
+                d.Z0[i, j] / PHIM[S[j]]
+    # the share multiplier is a quantity under either form: it leaves the reference price
+    zq(i, j) = shifters ? zq0(i, j) * SHW[cellix[(i, j)]] : zq0(i, j)
     zrp(i, j) = !augment ? 1 : cellprod ? PHIM[S[j]] * PHIC[cellix[(i, j)]] : PHIM[S[j]]
     PKV = _PdIndex((r, j) -> capk_cet ? PKJ[S[j]] : sectk ? PK[S[j]] : pk(r))
     PKE = _PdIndex((r, j) -> sectk ? PK[S[j]] : pk(r))      # the endowment side
-    kinc(x) = (sectk ? sum(PK[S[j]] * d.kd0[j] * KSCJ[S[j]] for j in Jr[x]) :
-                       pk(x) * sum(d.kd0[Jr[x]])) * KSC[x] * kapf[ridx(x)]
+    rsrc = _declare_resource!(M, bld)
+    kcells = capital_cells(d, opts)
+    kcap(x) = (sectk ? sum(PK[S[j]] * kcells[j] * KSCJ[S[j]] for j in Jr[x]) :
+                       pk(x) * sum(kcells[Jr[x]])) * KSC[x] * kapf[ridx(x)]
+    # a resource's rent is capital income of the owner of the sector's capital
+    kinc(x) = rsrc === nothing || (rnt = rsrc.inc(x)) === nothing ? kcap(x) : kcap(x) + rnt
     pdv(i, r) = cet ? PDR[cetix[(i, r)]] : PD[S[i]]
     PDV = _PdIndex(pdv)
     dests(j) = cet ? [r for r in 1:R if dest[j, r] > 0] : [d.region_of[j]]
@@ -365,13 +434,13 @@ function _declare_activities!(M, bld)
     tel(j) = cet ? ESUB_CET[BG[d.base_of[j]], rg(j)] : 0
     return (; dest = cet ? dest : nothing, cetix = cet ? cetix : nothing, eg, ei, sectk, capk_cet,
               KTR = capk_cet ? KTR : nothing, zq, zrp, PKV, PKE, kinc, pdv, PDV, dests, outv,
-              tel)
+              tel, rsrc, kcells, kcap)
 end
 
 "Composites, foreign exchange, wages, household goods and the agents."
 function _declare_agents!(M, bld)
-    (; pub_regional, Rg, opts, SK, NSK, d, lab_cet, n, R, Jr, S, rg, keep_external, xagents,
-       XRG, IVRG, pb, nb) = bld
+    @boxed (; pub_regional, Rg, opts, SK, NSK, d, lab_cet, n, R, Jr, S, rg, keep_external, xagents,
+              XRG, IVRG, pb, nb) = bld
     if pub_regional
         @commodities(M, begin
             PG[Rg], (description = "Government composite")

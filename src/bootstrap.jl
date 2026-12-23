@@ -1,17 +1,16 @@
-# Source load order. Every driver and the test suite includes this.
+# Loads the model's module and brings every name it defines into the module including this.
 
-using MPSGE, PATHSolver, JuMP, DataFrames
+using MPSGE, PATHSolver, JuMP, DataFrames, Arrow, CSV, LinearAlgebra, Random, Statistics,
+      Distributed
+import JSON, Serialization
 
 Base.Experimental.@optlevel 0
 
-const SRC_FILES = ("config.jl", "data.jl", "options.jl", "accounts.jl", "model.jl",
-                   "build_spec.jl", "build_declare.jl", "build_terms.jl", "build_activities.jl",
-                   "build_agents.jl", "household.jl", "report.jl", "dynamics.jl",
-                   "dyn_setup.jl", "dyn_solve.jl", "dyn_record.jl", "scenarios.jl",
-                   "montecarlo.jl")
+Base.identify_package("JLMacro") === nothing && push!(LOAD_PATH, dirname(@__DIR__))
+import JLMacro
 
-for f in SRC_FILES
-    include(joinpath(@__DIR__, f))
+# imported, not used: a method defined here on a bare name extends the package's function
+for n in names(JLMacro; all = true)
+    (startswith(string(n), '#') || n in (:JLMacro, :eval, :include, :__init__)) && continue
+    Core.eval(@__MODULE__, Expr(:import, Expr(:(:), Expr(:., :JLMacro), Expr(:., n))))
 end
-
-set_path_license()
