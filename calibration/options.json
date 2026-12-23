@@ -1,0 +1,159 @@
+{
+    "ScenarioBaseline": {
+        "fit": "The fitted baseline (BaselineFit) the scenarios run on.",
+        "scenario": "A scenario on the fit: :held runs on the fitted paths, :refit fits the scenario afresh; defaults to the fit's spec.",
+        "draw": "A Monte Carlo draw on the fit: :held keeps the fitted paths, :refit fits each draw afresh; defaults to the fit's spec.",
+        "changes": "Option fields the scenario changes on purpose, empty by default; every other field must match the fit's.",
+        "refit_uncertainty": "A scenario refit's uncertainty: :spec as the fit's spec sets it, :none with none, its sensitivity and draws left nothing. Its parameters, stop and targets are the same; on a fit of soft targets under sensitivity = :both, three refits took 279 runs and 31.2 s under :spec, 42 runs and 7.7 s under :none; on exact targets, whose sensitivity takes no run, 136 under both. A Monte Carlo draw's refit runs without uncertainty either way."
+    },
+    "BaselineSpec": {
+        "jacobian_updates": ":broyden updates the Jacobian after an accepted step by that step's secant, where the run bounds met and the measurement are the same at both points, in place of a difference Jacobian; any stop, stall or noise reading takes a difference Jacobian first, so the fit stops only where :none would, and an update counts as an iteration against max_iter. Measured: a smooth joint fit 70 runs to 60, a sequential fit 112 to 102, a fit of soft targets 96 to 101; fits on a cap's kink 131 to 189 and 137 to 152, a corner of two caps 583 to 808, three refits of exact targets 136 to 182; the fitted parameters within 1e-7 of :none's relatively, on a kink within 7e-6. It pays on smooth fits away from run bounds.",
+        "engine": "A block is the periods up to the next target date and its runs cost its own periods only. Measured on example_big over five periods: 16 parameters on 16 exact rows, 202.8 s joint (176 runs) against 121.9 s sequential (248 runs); 144 on 144, 2030 s (1666 runs) against 1141 s (2160 runs). Where exact targets identify every block the two agree (9.1e-15 in the parameters); with soft targets the sequential objective is not below the joint one (22.0091 against 21.9905 on a test design), since no block weighs its parameters' effect on later targets. Every instrument segment must end at a target date.",
+        "sequential_jacobian": ":full takes one whole-path Jacobian at the end, which judges each column over every period's rows and which the diagnostics, sensitivity and draws read; :blocks takes none, so no block's parameters are measured on later blocks' targets and uncertainty must be :none: it saves that Jacobian where only the baseline path is wanted.",
+        "evaluation": "Results, run counts and logs equal the serial fit's bit for bit; period_solves counts each run's periods in the process that made it, a worker going on from the runs it holds itself, so it can differ from the serial count by a few periods. Measured on example_big: a 16-parameter joint fit 212.1 s serial, 107.7 s on 2 workers, 66.4 s on 4; a 144-parameter sequential fit 887.8 s serial, 500.3 s on 2, 305.7 s on 4. The first distributed fit of a session starts the workers (97 s in the first test); where a run takes 0.1 to 0.3 s, distribution gains nothing. The workers need the PATH licence (fit_baseline's license) and every named function the spec uses.",
+        "nworkers": "0 counts the workers free memory holds at worker_memory each, parent_memory kept for the parent (the baseline block of data/parameters.json); a number is taken as given. Workers start on the first distributed fit and serve the session's later fits.",
+        "speculate": "Measured on example_big: a 16-parameter joint fit 107.7 s to 103.0 s on 2 workers and 66.4 s to 64.3 s on 4; a steer measured per iteration, 4 parameters, 223.2 s to 197.2 s on 2.",
+        "noise_over": ":stacked judges a column's noise over its largest slope in the stacked residual, prior rows included, so a column its prior outweighs resolves at a smaller step; :targets over its target slopes alone, the former rule. On example_big, forward_calibration with small_sectors = :fitted converges with every target met under :stacked (2325 runs); under :targets a column of RegionC coal and crude oil reads 1.07e-3 against noise_tol = 1e-3 and the fit falls short.",
+        "exact_rows": "Where exact targets cannot all be met, the fit is a shortfall: under :weighted it is the least squares of their misses over hard_sd, which outweigh every other row, so its other parameters are set only to that sum's rounding; under :constrained the exact rows' least squares comes first and the rows with an sd and the priors are fitted on what it leaves, and once that fit stops the exact rows alone are stepped on to the precision the solves allow (polish_tol tightens it).",
+        "hard_sd": "A target given sd = 0 is exact, its sd hard_sd times its value, and it counts met where its miss is within that sd. Under exact_rows = :constrained the fit weighs a held exact row at no more than HELD_HARD_SD (the baseline block's held_hard_sd) of its value, so with a larger hard_sd the fit's reported objective is in those weights.",
+        "noise_tol": "A column's noise is what its slopes at h, 2h and 4h leave after a linear truncation term; one above noise_tol is retried at larger steps and, still noisy, is a shortfall: raise step, set polish_tol where it lowers the noise, or target a readout the parameter moves more. A polish_tol under twice the rounding floor of the start's run (POLISH_FLOORS) stalls in some or all runs and adds noise, so all the fit's runs go without it; under one floor the run's floor warning fires, between one and two the fit warns. The fit's dyn holds the options its runs used, without that polish, so a run of it reproduces the fitted targets; its growth check and a scenario made on it run without it too, unless the scenario names polish_tol in changes; its user options keep the polish_tol given. A noisy column's text names the value to raise it to, also where only the fitted paths lift the floor over it. Stalled polishes in 165 periods measured: 5 at the floor, 1 at 1.5 times it, none from twice it."
+    },
+    "fit_baseline": {
+        "start": "The parameter vector the fit starts from; nothing starts at the priors. The fit is local: start elsewhere to compare.",
+        "license": "The PATH licence string; by default the environment's PATH_LICENSE_STRING, else the one the package carries."
+    },
+    "hindcast": {
+        "hold_out": "The target rows held out and predicted: a target index or vector of them, a family, a NamedTuple of targets, family and periods, or a function of target and period.",
+        "fit_on": "The target rows fitted on, selected as hold_out is; nothing fits on every row not held out. A row may not lie on both sides.",
+        "prior": "true runs the targets at the prior beside the fit to compare against; false skips that run.",
+        "start": "The parameter vector the fit on fit_on starts from; nothing starts at the priors.",
+        "license": "The PATH licence string; by default the environment's PATH_LICENSE_STRING, else the one the package carries."
+    },
+    "prior_from_fit": {
+        "dyn": "The projection's DynOptions, read with its build mm; nothing where the projection's build is not given.",
+        "rate": "The growth each key carries forward from the fit: :mean over its periods, :last, the last period's, or :trend, the slope of its path.",
+        "sd": "The prior sd of each instrument: :keep, the fit's own prior sd, :spread, the spread of the fit's rates, or a positive number.",
+        "sd_floor": "The least prior sd an instrument is given, a positive number.",
+        "sd_scaling": "How the sd scales from the history's period length to the projection's: :linear in their ratio, or :sqrt of it.",
+        "periods": "The projection periods the instruments move in; nothing keeps each fitted instrument's own.",
+        "profile": "The profile of the instruments' paths, one of :trend, :piecewise, :free; nothing keeps each fitted instrument's. A piecewise profile needs breaks.",
+        "breaks": "The periods a piecewise profile breaks at, in the projection's periods.",
+        "period": "The projection's period length in years; rates are scaled by period over history_period.",
+        "history_period": "The history fit's period length in years.",
+        "source": "Where each key's growth is read: :instrument, the fitted instrument's values, or :driver, the path the instrument rode, on the fit's own scale.",
+        "instruments": "The fitted instruments carried forward: :all, or indices or labels of the fit's instruments."
+    },
+    "targets_from_data": {
+        "years": "The years between the base table and the later one; with period it sets the target period.",
+        "period": "The model's period length in years.",
+        "families": "The target families read: :default, one family or a vector of them.",
+        "deflator": "The later year's price level over the base year's, one number or keyed by region or sector, for the families that read volumes.",
+        "path": "The path of the targets between the tables: :endpoint, one target at the later year, or :geometric, interpolated rows in every period between.",
+        "sd": "The sd of the endpoint targets: one number, or per family.",
+        "sd_kind": "Whether sd is :absolute or :relative to the value; one or per family.",
+        "interpolated_sd": "The sd of the interpolated rows of a :geometric path; nothing takes sd.",
+        "interpolated_sd_kind": "The kind of interpolated_sd, :absolute or :relative; nothing takes sd_kind.",
+        "valuation": "How the product is valued: :market, at market prices, or :factor_cost, net of the taxes on products.",
+        "share_rows": "Which share rows become targets: :drop_largest leaves out each set's largest share, which the others fix, or :all keeps every row.",
+        "regions": "The regions read: :all, or a vector of names or indices.",
+        "share_of": "What the ratio families divide by: :gdp or :absorption.",
+        "level": "The level a ratio family of public or trade columns is read at: :regional, per region, :aggregate, for the system, or :auto, as the build records them: regional where public_agents = :regional.",
+        "tax_attribution": "Where the taxes on products count: :consuming, in the buyer's product, or :producing, where the goods are made, which needs origin_prices or origin_volumes.",
+        "origin_prices": "Each origin's price in the later year over the base year's, keyed by region or sector, for the families that read purchases by origin.",
+        "origin_volumes": "The later year's purchases by origin at base-year prices, a regions by regions matrix or one per cell, beside origin_prices; they must agree with the later table's values over origin_prices to rounding.",
+        "duty_take": "The later year's duties by user, a NamedTuple of Dicts by region, where a duty is placed by user; needs the build."
+    },
+    "apply_baseline": {
+        "changes": "The fields of dyn the scenario changes from the fit's own; every other field must equal the fit's."
+    },
+    "refit_baseline": {
+        "changes": "The fields of dyn the scenario changes from the fit's own; every other field must equal the fit's.",
+        "start": "The parameter vector the refit starts from; by default the fit's own.",
+        "refit_uncertainty": "The refit's uncertainty: :spec as the fit's spec sets it, :none with none, its sensitivity and draws left nothing; its parameters, stop and targets are the same."
+    },
+    "structural": {
+        "periods": "The target periods, a vector or range within 2:n_periods.",
+        "gdp": "The product block: region => growth rates per period, read as soft targets with their instruments.",
+        "shares": "The shares block: sectors of a region => share paths, with their instruments.",
+        "intensity": "The intensity block: sector => emissions over output, or region => its households', by factors; needs emission_factors.",
+        "breaks": "The periods a piecewise path breaks at, strictly increasing within 3 and the last target period.",
+        "shares_by": "What moves the shares: :contrast, the productivity contrasts of the sectors, :taste, household demand shifters, or :use, the mix weights of the users; :taste needs demand_shifters, :use share_shifters and demand_shifters.",
+        "share_of": "What a share is of: the region's :value_added or :gross_output.",
+        "sd": "The sd of the soft targets: one positive number, or one per block as (gdp = , shares = , intensity = ).",
+        "prior_sd": "The prior sd of the instruments: one positive number, or one per block.",
+        "kw": "Fields of BaselineSpec, passed to the spec; instruments and targets come from the blocks."
+    },
+    "forward_calibration": {
+        "gdp": "Each region's product growth, region => rate per period or a vector of rates; the regions named get productivity instruments.",
+        "periods": "The target periods, increasing within 2:n_periods; nothing targets every period from 2.",
+        "shares": "Sector value-added share paths, sectors of a region => rates; each becomes a share target.",
+        "mix": "The keywords of generation_mix as a NamedTuple, (region = , values = ); the preset sets its periods, sd, profile and prior_sd.",
+        "energy": "Primary-energy carriers' price paths, sectors => rates; a carrier's price is held by its productivity, which may fall.",
+        "energy_deflator": "The deflator the carriers' prices are read over, a deflator of readout_price.",
+        "segments": "The emissions-trading segments' CO2 levels, name => (emitters, CO2 per period); each segment's CO2 price is fitted.",
+        "generation_cost": "The path of the generation's unit cost, which then takes the place of one technology's productivity; needs mix.",
+        "gdp_concept": "The product targeted: :absorption over the consumer price, or :income, income-side product, which needs gdp_side = :income and gdp_deflator = :consumer_price.",
+        "capital": "The capital stock: :stated, the path the frame states, or :accumulated, accumulated from investment; both need capital_supply = :stock.",
+        "closures": "Whether the build must take the forward calibration's closure: :strict refuses a departure, :any notes it.",
+        "generators": "Whether the generators' productivity is :held on its path or :fitted with the other sectors'.",
+        "small_sectors": "A sector whose gross output is under hard_sd of its region's value added: :held keeps its productivity on its path, :fitted fits it; under noise_over = :targets a fitted one can read past noise_tol.",
+        "max_fall": "The share a productivity may fall in a period, in [0, 1); 0 keeps the paths monotone.",
+        "weights": "The prior weights of the productivity instruments' keys.",
+        "prior_sd": "The prior sd of the productivity instruments.",
+        "segment_prior_sd": "The prior sd of the segments' CO2 prices.",
+        "engine": "The fit's engine, passed to the spec.",
+        "carriers": "What holds a carrier's price under energy: :productivity, its productivity, which may fall, as the reference holds it, the resource endowment exogenous; :resource, the endowment of its natural resource, which needs one by resource_share, its productivity then fitted with the other sectors'.",
+        "kw": "Fields of BaselineSpec, passed to the spec; instruments and targets come from gdp, shares and mix."
+    },
+    "forward_options": {
+        "net_saving": "Each region's net saving: :constant sets the external closure's target to :path, :scaled to :benchmark.",
+        "world": ":closed builds trade = :mrio, each region's net saving lent to the table's other regions; :open keeps the build's trade.",
+        "carbon": "CO2 pricing: :none, :prices, prices set by forward_dyn, or :cap, a permit cap.",
+        "carbon_households": "Whether the households' CO2 is priced too; needs carbon = :prices or :cap.",
+        "generation": "Whether to build the generation nest by technology, with share shifters.",
+        "aeei": "Whether to build cell productivity, which aeei moves.",
+        "capped": "The sectors the cap holds, as cap_sectors.",
+        "segments": "The emissions-trading segments, name => emitters; needs carbon = :cap and data.",
+        "data": "The loaded table, which sorts each segment's emitters into sectors or a region's households.",
+        "cbam_segment": "The segment whose permit price the border duty levies; needs segments.",
+        "free_allocation": "How permits are given free, as ets_allocation; needs carbon = :cap.",
+        "carbon_levy": "Where CO2 is priced: :output or :fuel; :auto takes :fuel under a cap and :output otherwise.",
+        "permit_revenue": "How the permits' revenue is divided; :auto takes :cap_share under a cap and :levied otherwise.",
+        "fuel_account": "The fuel account of CO2; :auto takes :apportioned under a cap with carbon_levy = :fuel, else :table.",
+        "fuel_carbon": "Weights of the fuel goods under fuel_account = :apportioned, fuel => weight."
+    },
+    "forward_dyn": {
+        "gdp": "Each region's product growth, as forward_calibration takes it.",
+        "capital": "The capital stock: :stated or :accumulated, as forward_calibration takes it.",
+        "depreciation": "The depreciation rate, in (0, 1).",
+        "aeei": "The yearly fall of the producers' energy inputs per unit, one rate or region => rate, above -1; needs cell_productivity.",
+        "generation": "The generators' productivity paths, technology => rates; needs a generation nest by technology.",
+        "capped": "The sectors the cap holds, which the build caps by cap_sectors.",
+        "co2_price": "Each sector's CO2 price, region or sector => prices, money per kg; needs carbon = :prices or segments.",
+        "co2_price_hh": "The households' CO2 price, region => prices; needs carbon_households.",
+        "ets_cap": "The permit cap's path relative to period 1; needs carbon = :cap and no segments.",
+        "segments": "The segments' CO2 levels, as forward_calibration takes them.",
+        "free_allocation": "Each sector's free share of permits, region or sector => shares; needs a build with free allocation."
+    },
+    "forward_departures": {
+        "gdp": "Each region's product growth, as forward_calibration takes it.",
+        "capital": "The capital stock, as forward_calibration takes it.",
+        "carriers": "What holds the carriers' prices, as forward_calibration takes it; :resource is a departure.",
+        "energy": "The primary-energy carriers, as forward_calibration takes them; a carrier with no natural resource is a departure."
+    },
+    "generation_mix": {
+        "region": "The region whose generation mix is moved.",
+        "values": "The target shares by technology, per period.",
+        "periods": "The target periods.",
+        "reference": "The technology whose productivity holds the cost: :largest, the region's largest generator, :none, or a technology.",
+        "cells": "The cells the mix moves: the generators' :sales or their :purchases.",
+        "sd": "The sd of the mix targets.",
+        "prior_sd": "The prior sd of the mix instruments.",
+        "profile": "The profile of the instruments' paths.",
+        "deflator": "The deflator the generators' prices are read over, a deflator of readout_price.",
+        "legs": "Whose purchases move: :producers, :all, with the households', investment's and government's, which needs demand_shifters, or :auto, :all where demand_shifters is built."
+    },
+    "mc_drift": {
+        "probs": "The quantiles of each target row's readout across the kept draws."
+    }
+}
